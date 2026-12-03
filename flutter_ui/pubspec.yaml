@@ -1,0 +1,48 @@
+name: rei_ui
+description: "Rei desktop voice and text assistant UI."
+publish_to: 'none'
+version: 3.0.0+1
+
+environment:
+  sdk: ^3.13.5
+
+dependencies:
+  flutter:
+    sdk: flutter
+  cupertino_icons: ^1.0.8
+  flutter_svg: ^2.5.1
+  shared_preferences: ^2.5.6
+  tray_manager: ^0.8.3
+  window_manager: ^0.6.0
+  hotkey_manager: ^0.3.0
+  local_notifier: ^0.1.6
+  win32: ^6.4.0
+  ffi: ^2.2.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
+
+  assets:
+    - assets/icons/
+
+  shaders:
+    - shaders/rei_orb.frag
+
+  fonts:
+    - family: Inter
+      fonts:
+        - asset: assets/fonts/Inter-Light.ttf
+          weight: 300
+        - asset: assets/fonts/Inter-Regular.ttf
+          weight: 400
+        - asset: assets/fonts/Inter-Medium.ttf
+          weight: 500
+        - asset: assets/fonts/Inter-SemiBold.ttf
+          weight: 600
+        - asset: assets/fonts/Inter-Bold.ttf
+          weight: 700
