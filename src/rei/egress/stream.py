@@ -1,9 +1,10 @@
-"""Open remote audio streams for in-app music playback.
+"""Open remote streams (audio playback & file downloads) through EgressGate.
 
 PyAV/ffmpeg opens its own network connections (outside Python's socket module,
-so the socket guard can't see them). That is why every stream URL is checked
-against the EgressGate here, before anything is opened.
+so the socket guard can't see them), and file downloads need EgressGate
+enforcement without letting capabilities import httpx directly.
 """
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
@@ -27,3 +28,22 @@ def open_audio(gate: EgressGate, url: str, headers: dict[str, str] | None = None
     if headers:
         options["headers"] = "".join(f"{k}: {v}\r\n" for k, v in headers.items())
     return av.open(url, options=options, timeout=15)
+
+
+def download_file(
+    gate: EgressGate,
+    url: str,
+    target_path: Path,
+    *,
+    purpose: str = "file_download",
+    chunk_size: int = 8192,
+    timeout: float = 60.0,
+) -> dict[str, Any]:
+    """Stream-download a remote HTTPS file through EgressGate into target_path."""
+    return gate.stream_download(
+        url,
+        target_path,
+        purpose=purpose,
+        chunk_size=chunk_size,
+        timeout=timeout,
+    )

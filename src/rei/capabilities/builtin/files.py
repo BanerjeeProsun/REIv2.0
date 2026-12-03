@@ -1,12 +1,19 @@
-from pydantic import BaseModel, ConfigDict, HttpUrl, Field
-from rei.capabilities.spec import CapabilitySpec, RiskTier, DataClass, RateLimit
+import os
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl
+
+from rei.capabilities.spec import CapabilitySpec, DataClass, RateLimit, RiskTier
+from rei.egress.gate import EgressGate
+from rei.egress.stream import download_file
 from rei.policy.schemas import PrivacyMode
 
 
 class DownloadFileArgs(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     url: HttpUrl = Field(..., max_length=2048)
-    name: str = Field(..., max_length=255, pattern=r"^[\w\-. ]+$")
+    name: str = Field(..., min_length=1, max_length=255, pattern=r"^[\w\-. ]+$")
 
 
 files_download_spec = CapabilitySpec(
@@ -26,20 +33,26 @@ files_download_spec = CapabilitySpec(
     modes=frozenset([PrivacyMode.LOCAL_ONLY, PrivacyMode.LOCAL_PLUS_WEB, PrivacyMode.CLOUD_ASSISTED]),
 )
 
+# Global EgressGate reference injected at startup
+_egress_gate: EgressGate | None = None
 
-def files_download_handler(args: DownloadFileArgs) -> dict[str, str]:
-    import httpx
-    import os
-    from pathlib import Path
-    
-    downloads_dir = Path(os.environ["USERPROFILE"]) / "Downloads"
-    downloads_dir.mkdir(exist_ok=True)
-    target_path = downloads_dir / args.name
-    
-    with httpx.stream("GET", str(args.url), follow_redirects=True) as response:
-        response.raise_for_status()
-        with open(target_path, "wb") as f:
-            for chunk in response.iter_bytes(chunk_size=8192):
-                f.write(chunk)
-                
-    return {"status": "success", "file": str(target_path)}
+
+def set_egress_gate(gate: EgressGate | None) -> None:
+    """Inject the shared EgressGate used for gated file downloads."""
+    global _egress_gate
+    _egress_gate = gate
+
+
+def files_download_handler(args: DownloadFileArgs) -> dict[str, Any]:
+    if _egress_gate is None:
+        raise ValueError("EgressGate not initialized")
+    if args.name in (".", ".."):
+        raise ValueError("Invalid file name")
+
+    base_dir = Path(os.environ.get("USERPROFILE") or str(Path.home())) / "Downloads"
+    base_dir.mkdir(parents=True, exist_ok=True)
+    target_path = (base_dir / args.name).resolve()
+    if not target_path.is_relative_to(base_dir.resolve()):
+        raise ValueError("Target path escapes Downloads directory")
+
+    return download_file(_egress_gate, str(args.url), target_path)

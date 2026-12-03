@@ -16,7 +16,12 @@ from rei.capabilities.builtin.system import (
     system_type_text_handler,
 )
 from rei.capabilities.builtin.files import files_download_spec, files_download_handler
-from rei.capabilities.builtin.memory import memory_remember_spec, memory_remember_handler
+from rei.capabilities.builtin.memory import (
+    memory_delete_handler,
+    memory_delete_spec,
+    memory_remember_handler,
+    memory_remember_spec,
+)
 
 
 def register_builtin(registry: CapabilityRegistry) -> None:
@@ -30,6 +35,7 @@ def register_builtin(registry: CapabilityRegistry) -> None:
     registry.register(system_type_text_spec, system_type_text_handler)
     registry.register(files_download_spec, files_download_handler)
     registry.register(memory_remember_spec, memory_remember_handler)
+    registry.register(memory_delete_spec, memory_delete_handler)
 
 
 __all__ = ["register_builtin"]

@@ -1,0 +1,2 @@
+# Blocked hostnames for [url_policy] (one host per line; subdomains also blocked)
+blocked.invalid
