@@ -1,21 +1,26 @@
-import sqlite3
 import json
+import sqlite3
+import threading
+import time
 from typing import Any, Optional
-import win32crypt # type: ignore
-from rei.policy.context import PolicyContext
+import win32crypt  # type: ignore
 from rei.capabilities.spec import DataClass
+from rei.policy.context import PolicyContext
+
 
 class MemoryWriteBlockedError(Exception):
     pass
 
+
 class MemoryStore:
     def __init__(self, db_path: str = ":memory:") -> None:
         self.db_path = db_path
+        self._lock = threading.RLock()
         self.conn = sqlite3.connect(db_path, check_same_thread=False)
         self._init_db()
 
     def _init_db(self) -> None:
-        with self.conn:
+        with self._lock, self.conn:
             self.conn.execute('''
                 CREATE TABLE IF NOT EXISTS memory (
                     id TEXT PRIMARY KEY,
@@ -40,17 +45,17 @@ class MemoryStore:
         desc, data = win32crypt.CryptUnprotectData(ciphertext, None, None, None, 0)
         return str(data.decode("utf-8"))
 
-    def write(self, memory_id: str, content: Any, kind: str, data_class: DataClass, 
+    def write(self, memory_id: str, content: Any, kind: str, data_class: DataClass,
               created_at: int, ctx: PolicyContext, expires_at: Optional[int] = None) -> None:
         # MEM-01: No memory writes from tainted contexts
         if ctx.taint:
             raise MemoryWriteBlockedError("Cannot write to memory during a tainted turn")
-            
+
         encrypted_content = self._encrypt(json.dumps(content))
-        
-        with self.conn:
+
+        with self._lock, self.conn:
             self.conn.execute('''
-                INSERT OR REPLACE INTO memory 
+                INSERT OR REPLACE INTO memory
                 (id, content, kind, data_class, origin, source_turn, tainted, created_at, expires_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', (
@@ -66,20 +71,33 @@ class MemoryStore:
             ))
 
     def read(self, memory_id: str) -> Optional[Any]:
-        cursor = self.conn.execute('SELECT content FROM memory WHERE id = ? AND deleted_at IS NULL', (memory_id,))
-        row = cursor.fetchone()
+        with self._lock:
+            cursor = self.conn.execute('SELECT content FROM memory WHERE id = ? AND deleted_at IS NULL', (memory_id,))
+            row = cursor.fetchone()
         if row:
             decrypted = self._decrypt(row[0])
             return json.loads(decrypted)
         return None
 
+    def delete(self, memory_id: str, deleted_at: Optional[int] = None) -> bool:
+        """Soft-delete a memory entry by id. Returns True if an active row was deleted."""
+        ts = deleted_at if deleted_at is not None else int(time.time())
+        with self._lock, self.conn:
+            cursor = self.conn.execute(
+                'UPDATE memory SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL',
+                (ts, memory_id),
+            )
+            return cursor.rowcount > 0
+
     def list_all(self) -> list[dict[str, Any]]:
-        cursor = self.conn.execute('''
-            SELECT id, content, kind, data_class, origin, source_turn, tainted, created_at, expires_at 
-            FROM memory WHERE deleted_at IS NULL ORDER BY created_at DESC
-        ''')
+        with self._lock:
+            cursor = self.conn.execute('''
+                SELECT id, content, kind, data_class, origin, source_turn, tainted, created_at, expires_at
+                FROM memory WHERE deleted_at IS NULL ORDER BY created_at DESC
+            ''')
+            rows = cursor.fetchall()
         results = []
-        for row in cursor.fetchall():
+        for row in rows:
             try:
                 decrypted = self._decrypt(row[1])
                 content = json.loads(decrypted)

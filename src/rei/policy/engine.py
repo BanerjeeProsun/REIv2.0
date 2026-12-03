@@ -1,15 +1,17 @@
+import hashlib
+import hmac
+import json
 import time
 import uuid
-import hmac
-import hashlib
-import json
 from typing import Any
-from rei.intents.schemas import IntentProposal
-from rei.policy.context import PolicyContext
-from rei.policy.schemas import PolicyDecision, Verdict, ConfirmLevel, Origin
-from rei.policy.grant import GrantToken
+from urllib.parse import urlparse
+
 from rei.capabilities.registry import CapabilityRegistry, UnknownCapabilityError
 from rei.capabilities.spec import RiskTier
+from rei.intents.schemas import IntentProposal
+from rei.policy.context import PolicyContext
+from rei.policy.grant import GrantToken
+from rei.policy.schemas import ConfirmLevel, Origin, PolicyDecision, Verdict
 
 
 class PolicyEngine:
@@ -77,6 +79,12 @@ class PolicyEngine:
                 # Egress pre-check mock
                 if ctx.privacy_mode.value == "LOCAL_ONLY":
                     return self._deny("EGRESS_BLOCKED_LOCAL_ONLY")
+
+            # 5b. URL policy for web.open_url and files.download
+            if intent.capability in ("web.open_url", "files.download"):
+                url_denial = self._check_url_policy(intent)
+                if url_denial is not None:
+                    return url_denial
 
             # 6. Rate limits
             now = time.time()
@@ -170,3 +178,54 @@ class PolicyEngine:
 
     def _escalate(self, level: ConfirmLevel, reason: str) -> PolicyDecision:
         return PolicyDecision(Verdict.CONFIRM, level, (reason,), self.policy_version)
+
+    def _check_url_policy(self, intent: IntentProposal) -> PolicyDecision | None:
+        raw_url = intent.args.get("url")
+        if raw_url is None:
+            return self._deny("URL_INVALID")
+        url_str = str(raw_url)
+
+        raw_policy = self.config.get("url_policy")
+        if raw_policy is not None and hasattr(raw_policy, "model_dump"):
+            url_policy: dict[str, Any] = raw_policy.model_dump()
+        elif isinstance(raw_policy, dict):
+            url_policy = raw_policy
+        else:
+            url_policy = {}
+
+        max_length = url_policy.get("max_length", 2048)
+        if isinstance(max_length, int) and max_length > 0 and len(url_str) > max_length:
+            return self._deny("URL_TOO_LONG")
+
+        parsed = urlparse(url_str)
+        schemes_cfg = url_policy.get("schemes")
+        allowed_schemes = (
+            [str(s).lower() for s in schemes_cfg]
+            if isinstance(schemes_cfg, list)
+            else ["https"]
+        )
+        if allowed_schemes and parsed.scheme.lower() not in allowed_schemes:
+            return self._deny("URL_SCHEME_BLOCKED")
+
+        hostname = (parsed.hostname or "").lower().rstrip(".")
+        if not hostname:
+            return self._deny("URL_INVALID")
+
+        blocked_tlds = {
+            str(t).lower().lstrip(".")
+            for t in url_policy.get("blocked_tlds", [])
+            if str(t).strip()
+        }
+        tld = hostname.rsplit(".", 1)[-1] if "." in hostname else ""
+        if tld and tld in blocked_tlds:
+            return self._deny("URL_TLD_BLOCKED")
+
+        blocked_hosts = {
+            str(h).lower().lstrip("*.").rstrip(".")
+            for h in url_policy.get("blocked_hosts", [])
+            if str(h).strip()
+        }
+        if any(hostname == bh or hostname.endswith("." + bh) for bh in blocked_hosts):
+            return self._deny("URL_HOST_BLOCKED")
+
+        return None

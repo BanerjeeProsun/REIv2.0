@@ -1,12 +1,21 @@
 import os
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl
-from rei.capabilities.spec import CapabilitySpec, RiskTier, DataClass, RateLimit
+
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_validator
+
+from rei.capabilities.spec import CapabilitySpec, DataClass, RateLimit, RiskTier
 from rei.policy.schemas import PrivacyMode
 
 
 class OpenUrlArgs(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     url: HttpUrl = Field(..., max_length=2048)
+
+    @field_validator("url")
+    @classmethod
+    def _https_only(cls, v: HttpUrl) -> HttpUrl:
+        if v.scheme.lower() != "https":
+            raise ValueError("Only https URLs are allowed")
+        return v
 
 
 web_open_url_spec = CapabilitySpec(
@@ -28,7 +37,8 @@ web_open_url_spec = CapabilitySpec(
 
 
 def web_open_url_handler(args: OpenUrlArgs) -> dict[str, str]:
-    # In a real implementation we would check the blocklist here
+    if args.url.scheme.lower() != "https":
+        raise ValueError("Only https URLs are allowed")
     url_str = str(args.url)
     os.startfile(url_str)  # noqa: S606
     return {"status": "success", "url": url_str}

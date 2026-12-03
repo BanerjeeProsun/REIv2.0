@@ -1,10 +1,13 @@
 import pytest
-from rei.policy.engine import PolicyEngine
-from rei.policy.context import PolicyContext
-from rei.policy.schemas import Origin, PrivacyMode, Verdict, ConfirmLevel
-from rei.intents.schemas import IntentProposal
-from rei.capabilities.registry import CapabilityRegistry
+from pydantic import ValidationError
 from rei.capabilities.builtin import register_builtin
+from rei.capabilities.builtin.web import OpenUrlArgs
+from rei.capabilities.registry import CapabilityRegistry
+from rei.intents.schemas import IntentProposal
+from rei.policy.config import load_policy_config
+from rei.policy.context import PolicyContext
+from rei.policy.engine import PolicyEngine
+from rei.policy.schemas import ConfirmLevel, Origin, PrivacyMode, Verdict
 
 @pytest.fixture
 def registry() -> CapabilityRegistry:
@@ -77,3 +80,99 @@ def test_policy_taint_escalation(engine: PolicyEngine) -> None:
     assert decision.verdict == Verdict.CONFIRM
     assert decision.confirm_level == ConfirmLevel.VOICE_OR_CLICK
     assert "TAINT_ESCALATION" in decision.reasons
+
+
+def test_open_url_args_https_only() -> None:
+    ok = OpenUrlArgs.model_validate({"url": "https://example.com/path"})
+    assert ok.url.scheme == "https"
+    with pytest.raises(ValidationError):
+        OpenUrlArgs.model_validate({"url": "http://example.com/path"})
+
+
+def test_policy_url_policy_enforcement(registry: CapabilityRegistry) -> None:
+    config = load_policy_config("src/rei/policy/policy.toml").model_dump()
+    config["url_policy"]["blocked_hosts"] = ["evil.example.com"]
+    config["url_policy"]["max_length"] = 80
+    url_engine = PolicyEngine(registry, config, b"k" * 32)
+    ctx = PolicyContext(
+        session_id="s1", turn_id="t1", origin=Origin.USER_TYPED,
+        privacy_mode=PrivacyMode.LOCAL_PLUS_WEB, taint=frozenset(),
+        settings={}, recent=None,
+    )
+
+    # 1. HTTP scheme blocked on files.download (and schema-rejected on web.open_url)
+    d_http_dl = url_engine.decide(
+        IntentProposal(
+            type="intent", capability="files.download", capability_version=1,
+            args={"url": "http://example.com/a.txt", "name": "a.txt"}, rationale="",
+        ),
+        ctx,
+    )
+    assert d_http_dl.verdict == Verdict.DENY
+    assert "URL_SCHEME_BLOCKED" in d_http_dl.reasons
+
+    d_http_open = url_engine.decide(
+        IntentProposal(
+            type="intent", capability="web.open_url", capability_version=1,
+            args={"url": "http://example.com"}, rationale="",
+        ),
+        ctx,
+    )
+    assert d_http_open.verdict == Verdict.DENY
+    assert "SCHEMA_INVALID" in d_http_open.reasons
+
+    # 2. Blocked TLDs (.zip / .mov)
+    for cap, args in [
+        ("web.open_url", {"url": "https://archive.zip/file"}),
+        ("files.download", {"url": "https://video.mov/clip.mp4", "name": "clip.mp4"}),
+    ]:
+        d_tld = url_engine.decide(
+            IntentProposal(type="intent", capability=cap, capability_version=1, args=args, rationale=""),
+            ctx,
+        )
+        assert d_tld.verdict == Verdict.DENY
+        assert "URL_TLD_BLOCKED" in d_tld.reasons
+
+    # 3. Blocked host and subdomain from blocklist
+    for host in ("evil.example.com", "sub.evil.example.com"):
+        d_host = url_engine.decide(
+            IntentProposal(
+                type="intent", capability="web.open_url", capability_version=1,
+                args={"url": f"https://{host}/"}, rationale="",
+            ),
+            ctx,
+        )
+        assert d_host.verdict == Verdict.DENY
+        assert "URL_HOST_BLOCKED" in d_host.reasons
+
+    # 4. Max length
+    d_long = url_engine.decide(
+        IntentProposal(
+            type="intent", capability="files.download", capability_version=1,
+            args={"url": "https://example.com/" + ("a" * 100), "name": "a.txt"}, rationale="",
+        ),
+        ctx,
+    )
+    assert d_long.verdict == Verdict.DENY
+    assert "URL_TOO_LONG" in d_long.reasons
+
+    # 5. Clean HTTPS URL allowed to confirm
+    d_ok_open = url_engine.decide(
+        IntentProposal(
+            type="intent", capability="web.open_url", capability_version=1,
+            args={"url": "https://example.com/docs"}, rationale="",
+        ),
+        ctx,
+    )
+    assert d_ok_open.verdict == Verdict.CONFIRM
+    assert d_ok_open.confirm_level == ConfirmLevel.VOICE_OR_CLICK
+
+    d_ok_dl = url_engine.decide(
+        IntentProposal(
+            type="intent", capability="files.download", capability_version=1,
+            args={"url": "https://example.com/file.txt", "name": "file.txt"}, rationale="",
+        ),
+        ctx,
+    )
+    assert d_ok_dl.verdict == Verdict.CONFIRM
+    assert d_ok_dl.confirm_level == ConfirmLevel.CLICK

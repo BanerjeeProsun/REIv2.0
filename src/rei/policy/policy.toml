@@ -12,7 +12,7 @@ max_intents_per_turn = 3
 "email.send" = "5/hour"
 
 [preauthorise]
-allowed = ["web.lookup", "email.list_subjects"]
+allowed = ["email.list_recent", "email.read", "apps.open", "media.set_volume", "media.control"]
 
 [disabled]
 capabilities = []
