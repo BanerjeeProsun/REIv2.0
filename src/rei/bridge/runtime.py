@@ -861,13 +861,21 @@ def build_headless_runtime(server: BridgeServer) -> BridgeCoreRuntime:
     egress_gate.connector_hosts = connectors.hosts
     connectors.load()
 
+    repo_root = Path(__file__).resolve().parents[3]
+    models_dir = Path("models")
+    if not models_dir.exists() and (repo_root / "models").exists():
+        models_dir = repo_root / "models"
+    lockfile_path = Path("models.lock")
+    if not lockfile_path.exists() and (repo_root / "models.lock").exists():
+        lockfile_path = repo_root / "models.lock"
+
     sidecar: Any = None
     ack_cache: Any = None
     try:
         sidecar_mod = importlib.import_module("rei.tts_sidecar")
         sidecar_cls = getattr(sidecar_mod, "TtsSidecarClient", None)
         if sidecar_cls is not None:
-            sidecar = sidecar_cls(models_dir=Path("models"), lockfile_path=Path("models.lock"))
+            sidecar = sidecar_cls(models_dir=models_dir, lockfile_path=lockfile_path)
     except Exception:
         sidecar = None
     try:
@@ -885,9 +893,9 @@ def build_headless_runtime(server: BridgeServer) -> BridgeCoreRuntime:
     if "ack_cache" in tts_params:
         tts_kwargs["ack_cache"] = ack_cache
 
-    model_loader = ModelLoader("models.lock")
+    model_loader = ModelLoader(str(lockfile_path))
     try:
-        tts_model = model_loader.verify_and_get_path(Path("models"), "kokoro-v0_19.onnx")
+        tts_model = model_loader.verify_and_get_path(models_dir, "kokoro-v0_19.onnx")
         tts = TextToSpeech(tts_model, **tts_kwargs)
         default_tts_name = "kokoro-onnx"
     except Exception:
@@ -936,7 +944,7 @@ def build_headless_runtime(server: BridgeServer) -> BridgeCoreRuntime:
     except Exception:
         cloud_model = None
     try:
-        model_path = model_loader.verify_and_get_path(Path("models"), "Llama-3.2-1B-Instruct-Q4_K_M.gguf")
+        model_path = model_loader.verify_and_get_path(models_dir, "Llama-3.2-1B-Instruct-Q4_K_M.gguf")
         local_model: Any = LocalPlanner(model_path, n_ctx=4096)
     except Exception:
         local_model = None

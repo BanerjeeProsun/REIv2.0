@@ -6,6 +6,38 @@ import 'dart:math';
 
 import 'package:rei_ui/bridge/protocol.dart';
 
+/// Walks upward from [startDirs] to locate the Rei repository root
+/// (identified by `models.lock` or `.venv/Scripts/rei-core.exe`).
+String? findReiRepoRoot({
+  String? startDir,
+  String? executablePath,
+}) {
+  final seeds = <String>[
+    if (startDir != null && startDir.isNotEmpty) startDir,
+    Directory.current.path,
+    if (executablePath != null && executablePath.isNotEmpty)
+      File(executablePath).parent.path
+    else
+      File(Platform.resolvedExecutable).parent.path,
+  ];
+  for (final seed in seeds) {
+    var dir = Directory(seed).absolute;
+    for (var depth = 0; depth < 8; depth += 1) {
+      final lock = File('${dir.path}${Platform.pathSeparator}models.lock');
+      final venvCore = File(
+        '${dir.path}${Platform.pathSeparator}.venv${Platform.pathSeparator}Scripts${Platform.pathSeparator}rei-core.exe',
+      );
+      if (lock.existsSync() || venvCore.existsSync()) {
+        return dir.path;
+      }
+      final parent = dir.parent;
+      if (parent.path == dir.path) break;
+      dir = parent;
+    }
+  }
+  return null;
+}
+
 /// Generates a cryptographically random 32-byte hex token for `REI_BRIDGE_TOKEN`.
 String generateBridgeToken() {
   final rng = Random.secure();
@@ -111,20 +143,44 @@ class ProcessReiCoreTransport implements ReiBridgeTransport {
   }
 
   Future<Process> _startCoreProcess(Map<String, String> env) async {
+    final repoRoot = findReiRepoRoot(startDir: workingDirectory);
+    final effectiveWorkDir = workingDirectory ?? repoRoot;
+    final launchEnv = Map<String, String>.from(env);
+    var resolvedExe = executable;
+
+    if (repoRoot != null) {
+      final venvScripts =
+          '$repoRoot${Platform.pathSeparator}.venv${Platform.pathSeparator}Scripts';
+      final sep = Platform.isWindows ? ';' : ':';
+      final existingPath = launchEnv['PATH'] ?? launchEnv['Path'] ?? '';
+      if (!existingPath.toLowerCase().contains(venvScripts.toLowerCase())) {
+        launchEnv['PATH'] =
+            existingPath.isEmpty ? venvScripts : '$venvScripts$sep$existingPath';
+      }
+      if (executable == 'rei-core') {
+        final candidate = File(
+          '$venvScripts${Platform.pathSeparator}${Platform.isWindows ? 'rei-core.exe' : 'rei-core'}',
+        );
+        if (candidate.existsSync()) {
+          resolvedExe = candidate.path;
+        }
+      }
+    }
+
     try {
       return await Process.start(
-        executable,
+        resolvedExe,
         arguments,
-        workingDirectory: workingDirectory,
-        environment: env,
+        workingDirectory: effectiveWorkDir,
+        environment: launchEnv,
       );
     } on ProcessException {
       // Fallback to `uv run --no-sync rei-core` when running directly from repo checkout.
       return await Process.start(
         'uv',
         ['run', '--no-sync', executable, ...arguments],
-        workingDirectory: workingDirectory,
-        environment: env,
+        workingDirectory: effectiveWorkDir,
+        environment: launchEnv,
       );
     }
   }

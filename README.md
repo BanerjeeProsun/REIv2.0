@@ -64,18 +64,19 @@ uv run --no-sync python scripts/download_qwen_tts.py
 
 *(Optional)* Add `NIM_API_KEY=...` to `.env` if you plan to use Cloud-Assisted mode.
 
-### 2. Build and Launch the Assistant (Recommended)
-Build the Flutter Windows desktop client once, then launch it **from the repository root** so `models/`, `models.lock`, and `.venv/` resolve cleanly:
+### 2. Build and Launch the Assistant (1-Click)
+Build the Flutter Windows desktop client once:
 
 ```powershell
-# Build the Windows executable
 cd flutter_ui
 flutter build windows
 cd ..
-
-# Launch Rei from the repo root (spawns `rei-core` automatically)
-.\flutter_ui\build\windows\x64\runner\Release\rei_ui.exe
 ```
+
+Then launch Rei using any of these methods (no terminal or manual `PATH` needed — `rei_ui.exe` automatically locates `.venv\Scripts\rei-core.exe` and `models/`):
+- **Repo launcher:** Double-click `Rei.cmd` (or run `.\Rei.cmd`)
+- **Direct binary:** Double-click `flutter_ui\build\windows\x64\runner\Release\rei_ui.exe`
+- **Start Menu / Autostart:** Launch **Rei** from the Windows Start Menu, or toggle **Start at Logon** in Settings
 
 On launch:
 1. Rei starts in the **Locked** state and triggers **Windows Hello / PIN** verification.

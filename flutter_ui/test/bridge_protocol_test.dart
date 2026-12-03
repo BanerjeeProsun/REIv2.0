@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rei_ui/bridge/bridge_client.dart';
@@ -209,5 +210,26 @@ void main() {
 
     await client.dispose();
     await transport.dispose();
+  });
+
+  test('findReiRepoRoot resolves repository root from nested runner path', () async {
+    final tempRoot = await Directory.systemTemp.createTemp('rei_root_test_');
+    try {
+      await File('${tempRoot.path}${Platform.pathSeparator}models.lock')
+          .writeAsString('{}');
+      final nested = Directory(
+        '${tempRoot.path}${Platform.pathSeparator}flutter_ui${Platform.pathSeparator}build${Platform.pathSeparator}windows${Platform.pathSeparator}x64${Platform.pathSeparator}runner${Platform.pathSeparator}Release',
+      );
+      await nested.create(recursive: true);
+      final exe = File('${nested.path}${Platform.pathSeparator}rei_ui.exe');
+      await exe.writeAsString('');
+
+      expect(
+        findReiRepoRoot(startDir: nested.path, executablePath: exe.path),
+        tempRoot.path,
+      );
+    } finally {
+      await tempRoot.delete(recursive: true);
+    }
   });
 }
