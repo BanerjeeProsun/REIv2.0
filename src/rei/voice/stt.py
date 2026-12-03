@@ -1,10 +1,12 @@
 import asyncio
-import numpy as np
 import os
 import re
 import site
+import time
 from pathlib import Path
 from typing import Any
+
+import numpy as np
 
 # Add pip-installed NVIDIA DLLs to PATH for CTranslate2 GPU support
 try:
@@ -19,6 +21,7 @@ except (AttributeError, OSError):
     pass
 
 from faster_whisper import WhisperModel  # type: ignore
+
 from rei.core.cancellation import CancelToken
 
 
@@ -62,26 +65,36 @@ class SpeechToText:
         # Rei's TTS and planner are English-only. Auto-detection often mistakes
         # accented English for another language and returns non-Latin script.
         self.language = language
+        self.device = "cpu"
+        self._warmed = False
         # local_files_only: load from the Hugging Face cache without contacting
         # the hub. Rei's socket guard blocks that egress, which made both the
         # GPU and CPU loads fail at startup.
         try:
             print("Loading Whisper on GPU (CUDA)...")
             self.model = WhisperModel(model_size, device="cuda", compute_type="float16", local_files_only=True)
-            # Pre-warm the model
-            dummy_audio = np.zeros(16000, dtype=np.float32)
-            self.model.transcribe(dummy_audio, beam_size=1)
+            self.device = "cuda"
+            self.warmup()
             print("Whisper GPU Active.")
         except Exception as e:
             print(f"GPU fallback triggered: {e}. Falling back to CPU...")
             try:
                 self.model = WhisperModel(model_size, device="cpu", compute_type="int8", local_files_only=True)
-                # Pre-warm the model
-                dummy_audio = np.zeros(16000, dtype=np.float32)
-                self.model.transcribe(dummy_audio, beam_size=1)
+                self.device = "cpu"
+                self.warmup()
                 print("Whisper CPU Active.")
             except Exception as e2:
                 raise STTError(f"Failed to load Whisper model: {e2}")
+
+    def warmup(self) -> float:
+        """Run a short dummy transcription so CUDA kernels and VAD filters are warm."""
+        t0 = time.perf_counter()
+        dummy_audio = np.zeros(16000, dtype=np.float32)
+        segments, _ = self.model.transcribe(dummy_audio, beam_size=1, language=self.language)
+        for _ in segments:
+            pass
+        self._warmed = True
+        return (time.perf_counter() - t0) * 1000.0
 
     async def transcribe(self, audio: np.ndarray, cancel_token: CancelToken) -> str:
         """Transcribe an audio chunk. Audio must be 16kHz float32."""
@@ -98,6 +111,7 @@ class SpeechToText:
                 # Whisper's own VAD trims non-speech, and not conditioning on
                 # previous text stops one phantom phrase from seeding the next
                 vad_filter=True,
+                vad_parameters={"min_silence_duration_ms": 350, "speech_pad_ms": 200},
                 condition_on_previous_text=False,
             )
             text = "".join(segment.text for segment in segments if keep_segment(segment))

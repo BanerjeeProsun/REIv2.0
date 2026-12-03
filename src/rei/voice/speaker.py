@@ -13,6 +13,8 @@ class Speaker:
     - Marks the shared EchoCanceller active so the mic ignores Rei's own voice,
       whichever path triggered the speech.
     - A new say() interrupts the current one (barge-in).
+    - Optional voice-onset barge-in (`barge_in_enabled`, default False) cancels
+      the active CancelToken and stops TTS playback immediately.
     - Never raises TTS errors to the caller: a failed utterance is logged and
       the turn still completes, so the UI can always leave "Speaking...".
     """
@@ -23,11 +25,13 @@ class Speaker:
         aec: EchoCanceller,
         on_level: Callable[[float], None] = lambda level: None,
         echo_tail_s: float = 0.4,
+        barge_in_enabled: bool = False,
     ) -> None:
         self.tts = tts
         self.aec = aec
         self.on_level = on_level
         self.echo_tail_s = echo_tail_s
+        self.barge_in_enabled = barge_in_enabled
         self._lock = asyncio.Lock()
         self._current: CancelToken | None = None
         # What Rei is saying right now (and said last), so the mic can tell
@@ -38,6 +42,16 @@ class Speaker:
     @property
     def is_speaking(self) -> bool:
         return self._current is not None
+
+    def set_barge_in_enabled(self, enabled: bool) -> None:
+        self.barge_in_enabled = bool(enabled)
+
+    def barge_in(self) -> bool:
+        """Interrupt active speech when barge-in setting is enabled."""
+        if not self.barge_in_enabled or not self.is_speaking:
+            return False
+        self.stop()
+        return True
 
     def stop(self) -> None:
         if self._current is not None:

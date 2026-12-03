@@ -1,13 +1,14 @@
 import asyncio
 from collections import deque
-import numpy as np
 from typing import Callable
 
-from rei.voice.capture import AudioCapture
-from rei.voice.vad import VoiceActivityDetector
-from rei.voice.stt import SpeechToText
-from rei.voice.aec import EchoCanceller
+import numpy as np
+
 from rei.core.cancellation import CancelToken
+from rei.voice.aec import EchoCanceller
+from rei.voice.capture import AudioCapture
+from rei.voice.stt import SpeechToText
+from rei.voice.vad import VoiceActivityDetector
 
 # Noise rejection tunables. webrtcvad alone fires on keyboards, fans and taps,
 # so a chunk only counts as speech when it is also clearly louder than the
@@ -24,7 +25,7 @@ PLAYBACK_MIN_RMS = 0.03
 ONSET_CHUNKS = 3             # consecutive speech chunks (~90 ms) to start
 PREROLL_CHUNKS = 10          # audio kept before onset so words aren't clipped
 MIN_VOICED_CHUNKS = 8        # ~240 ms of speech, or it was a noise burst
-END_SILENCE_S = 0.6          # pause that ends an utterance
+END_SILENCE_S = 0.36         # tuned endpoint silence (360 ms) to cut tail latency without clipping
 MAX_UTTERANCE_S = 30.0
 
 
@@ -50,6 +51,10 @@ class VoiceLoop:
         on_volume: Callable[[float], None] = lambda v: None,
         on_transcribing: Callable[[], None] = lambda: None,
         on_discard: Callable[[], None] = lambda: None,
+        *,
+        end_silence_s: float = END_SILENCE_S,
+        barge_in_enabled: bool = False,
+        on_barge_in: Callable[[], None] = lambda: None,
     ) -> None:
         self.capture = capture
         self.vad = vad
@@ -59,6 +64,8 @@ class VoiceLoop:
         self.on_volume = on_volume
         self.on_transcribing = on_transcribing
         self.on_discard = on_discard
+        self.barge_in_enabled = barge_in_enabled
+        self.on_barge_in = on_barge_in
         self._running = False
 
         self.noise_floor = NOISE_FLOOR_INIT
@@ -70,7 +77,8 @@ class VoiceLoop:
         self._during_playback = False
 
         chunks_per_s = capture.sample_rate / capture.chunk_size
-        self.silence_threshold_chunks = max(1, int(END_SILENCE_S * chunks_per_s))
+        self.end_silence_s = end_silence_s
+        self.silence_threshold_chunks = max(1, int(round(end_silence_s * chunks_per_s)))
         self.max_utterance_chunks = int(MAX_UTTERANCE_S * chunks_per_s)
 
     @property
@@ -123,6 +131,8 @@ class VoiceLoop:
                     self._silence_frames = 0
                     self._during_playback = playback
                     self._preroll.clear()
+                    if playback and self.barge_in_enabled:
+                        self.on_barge_in()
             else:
                 self._onset = 0
                 # Learn the room only from quiet, non-playback audio

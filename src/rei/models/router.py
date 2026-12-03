@@ -41,6 +41,7 @@ class ModelRouter(ModelAdapter):
         cancel_token: CancelToken,
         deadline_ms: int = 60000,
         schema: dict[str, Any] | None = None,
+        system: str | None = None,
     ) -> str:
         if not self.local_model:
             raise RuntimeError("No local model available")
@@ -48,8 +49,11 @@ class ModelRouter(ModelAdapter):
         generate_json = getattr(self.local_model, "generate_json", None)
         if schema is not None and generate_json is not None:
             # Registry-derived grammar: the small model can only emit valid intents
-            return str(await generate_json(None, prompt, schema, cancel_token, deadline_ms=deadline_ms, max_tokens=512))
-        return await self.local_model.generate(prompt, cancel_token, deadline_ms=deadline_ms)
+            return str(
+                await generate_json(system, prompt, schema, cancel_token, deadline_ms=deadline_ms, max_tokens=512)
+            )
+        full_prompt = f"{system}\n\n{prompt}" if system else prompt
+        return await self.local_model.generate(full_prompt, cancel_token, deadline_ms=deadline_ms)
 
     async def generate_cloud(self, sanitized_prompt: str, cancel_token: CancelToken, deadline_ms: int = 15000) -> str:
         if not self.cloud_model:

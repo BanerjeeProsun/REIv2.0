@@ -1,10 +1,14 @@
 import asyncio
 import json
+import os
 import threading
+import time
 from pathlib import Path
 from typing import Any
-from rei.models.adapter import ModelAdapter
+
 from rei.core.cancellation import CancelToken
+from rei.models.adapter import ModelAdapter
+
 
 class LocalPlannerError(Exception):
     pass
@@ -38,11 +42,19 @@ PLANNER_SCHEMA: dict[str, Any] = {
 
 
 class LocalPlanner(ModelAdapter):
-    """Wraps llama-cpp-python for local GGUF inference."""
+    """Wraps llama-cpp-python for local GGUF inference with KV prefix caching."""
 
-    def __init__(self, model_path: Path, n_ctx: int = 4096, n_threads: int | None = None) -> None:
+    def __init__(
+        self,
+        model_path: Path,
+        n_ctx: int = 4096,
+        n_threads: int | None = None,
+        n_gpu_layers: int = -1,
+        cache_capacity_bytes: int = 256 * 1024 * 1024,
+    ) -> None:
         try:
             from llama_cpp import Llama
+            llama_ram_cache = getattr(__import__("llama_cpp"), "LlamaRAMCache", None)
         except ImportError:
             raise LocalPlannerError(
                 "llama-cpp-python is not installed. Please install it to use LocalPlanner."
@@ -51,19 +63,49 @@ class LocalPlanner(ModelAdapter):
         if not model_path.exists():
             raise LocalPlannerError(f"Model file not found: {model_path}")
 
+        if n_threads is None:
+            # Physical-core friendly default reduces CPU thread contention when GPU offload is unavailable
+            n_threads = max(2, min(8, (os.cpu_count() or 4) // 2))
+
         try:
             self.model = Llama(
                 model_path=str(model_path),
                 n_ctx=n_ctx,
                 n_threads=n_threads,
-                verbose=False
+                n_threads_batch=n_threads,
+                n_gpu_layers=n_gpu_layers,
+                verbose=False,
             )
+            if cache_capacity_bytes > 0 and llama_ram_cache is not None:
+                self._cache: Any = llama_ram_cache(capacity_bytes=cache_capacity_bytes)
+                self.model.set_cache(self._cache)
+            else:
+                self._cache = None
         except Exception as e:
             raise LocalPlannerError(f"Failed to load GGUF model: {e}")
 
         # llama.cpp contexts are not thread-safe; a timed-out call may still be
         # running in its worker thread when the next one starts.
         self._lock = threading.Lock()
+        self._warmed = False
+
+    def warmup(self, system: str | None = None, schema: dict[str, Any] | None = None) -> float:
+        """Pre-warm model, GBNF grammar, and KV prefix cache at launch. Returns elapsed ms."""
+        t0 = time.perf_counter()
+        messages: list[dict[str, str]] = []
+        if system:
+            messages.append({"role": "system", "content": system})
+        messages.append({"role": "user", "content": "User said: hi\n\nRespond with JSON:"})
+        active_schema = schema or PLANNER_SCHEMA
+        with self._lock:
+            self.model.create_chat_completion(
+                messages=messages,  # type: ignore[arg-type]
+                response_format={"type": "json_object", "schema": active_schema},
+                max_tokens=16,
+                temperature=0.0,
+            )
+        self._warmed = True
+        return (time.perf_counter() - t0) * 1000.0
 
     async def generate(self, prompt: str, cancel_token: CancelToken, deadline_ms: int = 60000) -> str:
         return await self.generate_json(
