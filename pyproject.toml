@@ -29,6 +29,9 @@ dependencies = [
     "yt-dlp>=2026.8.19",
 ]
 
+[project.scripts]
+rei-core = "rei.bridge.main:main"
+
 [project.optional-dependencies]
 dev = [
     "ruff",
