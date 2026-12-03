@@ -1,0 +1,715 @@
+"""Headless core runtime adapter connecting Rei's pipeline to BridgeServer."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import secrets
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+from rei.bridge.protocol import (
+    ActivityPayload,
+    BridgeStateValue,
+    CapabilitiesListPayload,
+    CapabilityItemPayload,
+    ConfirmMode,
+    ConfirmRequestPayload,
+    ConfirmResponsePayload,
+    ConnectorItemPayload,
+    ConnectorsListPayload,
+    Envelope,
+    ErrorPayload,
+    InputTextPayload,
+    LevelPayload,
+    MemoryDeletePayload,
+    MemoryItemPayload,
+    MemoryListPayload,
+    PrivacyModePayload,
+    PrivacyModeSetPayload,
+    PrivacyModeValue,
+    ReplyPayload,
+    SettingsSetPayload,
+    SettingsSnapshotPayload,
+    StatePayload,
+    ThemeModeValue,
+    TranscriptPayload,
+    AuthRequestPayload,
+)
+from rei.bridge.websocket import BridgeServer
+from rei.capabilities.registry import CapabilityRegistry
+from rei.capabilities.spec import DataClass
+from rei.confirm.broker import ConfirmationBroker
+from rei.confirm.voice import VoiceConfirmer
+from rei.core.cancellation import CancelToken
+from rei.core.orchestrator import Orchestrator
+from rei.intents.schemas import IntentProposal
+from rei.policy.context import PolicyContext
+from rei.policy.schemas import Origin, PrivacyMode
+
+logger = logging.getLogger(__name__)
+
+_PRIVACY_LABELS: dict[PrivacyMode, tuple[PrivacyModeValue, str]] = {
+    PrivacyMode.LOCAL_ONLY: ("local_only", "Local Only"),
+    PrivacyMode.LOCAL_PLUS_WEB: ("local_plus_web", "Local + Connectors"),
+    PrivacyMode.CLOUD_ASSISTED: ("cloud_assisted", "Cloud Assisted"),
+}
+_LABEL_TO_MODE: dict[str, PrivacyMode] = {
+    "local_only": PrivacyMode.LOCAL_ONLY,
+    "local_plus_web": PrivacyMode.LOCAL_PLUS_WEB,
+    "cloud_assisted": PrivacyMode.CLOUD_ASSISTED,
+}
+
+
+class BridgeConfirmationUI:
+    """Headless confirmation UI client backed by BridgeServer (`confirm.request` / `confirm.response`)."""
+
+    def __init__(
+        self,
+        send_fn: Callable[[Envelope], bool],
+        *,
+        confirmer: VoiceConfirmer | None = None,
+        say: Callable[[str], Awaitable[None]] | None = None,
+        describe: Callable[[IntentProposal], str] = lambda i: i.capability,
+        mic_active: Callable[[], bool] = lambda: False,
+        on_listen: Callable[[bool], None] = lambda listening: None,
+        registry: CapabilityRegistry | None = None,
+        voice_window_s: float = 10.0,
+        click_window_s: float = 30.0,
+    ) -> None:
+        self._send = send_fn
+        self.confirmer = confirmer
+        self.say = say
+        self.describe = describe
+        self.mic_active = mic_active
+        self.on_listen = on_listen
+        self.registry = registry
+        self.voice_window_s = voice_window_s
+        self.click_window_s = click_window_s
+        self.pending_confirmations: dict[str, asyncio.Future[bool]] = {}
+
+    def resolve(self, intent_id: str, approved: bool) -> bool:
+        fut = self.pending_confirmations.get(intent_id)
+        if fut is not None and not fut.done():
+            fut.set_result(approved)
+            return True
+        return False
+
+    def deny_all(self) -> None:
+        for intent_id in list(self.pending_confirmations):
+            self.resolve(intent_id, False)
+
+    async def prompt_voice_or_click(self, intent: IntentProposal) -> bool:
+        return await self._request(intent, mode="voice_or_click", strict=False, review=False)
+
+    async def prompt_click(self, intent: IntentProposal) -> bool:
+        return await self._request(intent, mode="click", strict=True, review=False)
+
+    async def prompt_click_with_review(self, intent: IntentProposal) -> bool:
+        return await self._request(intent, mode="click_with_review", strict=True, review=True)
+
+    async def _request(
+        self,
+        intent: IntentProposal,
+        *,
+        mode: ConfirmMode,
+        strict: bool,
+        review: bool,
+    ) -> bool:
+        intent_id = str(uuid.uuid4())
+        loop = asyncio.get_running_loop()
+        click_fut: asyncio.Future[bool] = loop.create_future()
+        self.pending_confirmations[intent_id] = click_fut
+
+        summary = self.describe(intent)
+        if review:
+            summary = f"{summary} (External content involved: {intent.args})"
+
+        tier = "R2"
+        if self.registry is not None:
+            try:
+                tier = self.registry.get_spec(intent.capability).tier.value
+            except Exception:
+                logger.debug("Falling back to default tier for %s", intent.capability, exc_info=True)
+
+        voice = self.confirmer is not None and self.mic_active()
+        timeout_s = self.voice_window_s if voice else self.click_window_s
+        hint = ('Say "confirm" or "no".' if strict else 'Say "yes" or "no".') if voice else None
+
+        self._send(
+            Envelope.build(
+                "confirm.request",
+                ConfirmRequestPayload(
+                    id=intent_id,
+                    capability=intent.capability,
+                    tier=tier,
+                    args_summary=summary,
+                    mode=mode,
+                    timeout_s=timeout_s,
+                    strict=strict,
+                    hint=hint,
+                ),
+            )
+        )
+
+        voice_fut: asyncio.Future[bool] | None = None
+        try:
+            if self.say is not None:
+                question = f"{summary}. {'Say confirm to go ahead, or no.' if strict else 'Should I? Say yes or no.'}"
+                speak_fut: asyncio.Future[Any] = asyncio.ensure_future(self.say(question))
+                await asyncio.wait([speak_fut, click_fut], return_when=asyncio.FIRST_COMPLETED)
+                if click_fut.done():
+                    speak_fut.cancel()
+                    return bool(click_fut.result())
+
+            if voice and self.confirmer is not None:
+                voice_fut = self.confirmer.expect(strict)
+                self.on_listen(True)
+
+            waiters: list[asyncio.Future[bool]] = [click_fut] + ([voice_fut] if voice_fut else [])
+            done, _ = await asyncio.wait(waiters, timeout=timeout_s, return_when=asyncio.FIRST_COMPLETED)
+            for fut in done:
+                if not fut.cancelled():
+                    return bool(fut.result())
+            return False
+        finally:
+            if voice_fut is not None and self.confirmer is not None:
+                self.confirmer.cancel()
+                self.on_listen(False)
+            self.pending_confirmations.pop(intent_id, None)
+
+
+class BridgeCoreRuntime:
+    """Headless bridge runtime handling UI->Python messages and streaming Python->UI updates."""
+
+    def __init__(
+        self,
+        server: BridgeServer,
+        *,
+        orchestrator: Orchestrator | None = None,
+        registry: CapabilityRegistry | None = None,
+        store: Any = None,
+        connectors: Any = None,
+        egress_gate: Any = None,
+        speaker: Any = None,
+        confirmer: VoiceConfirmer | None = None,
+        confirm_ui: BridgeConfirmationUI | None = None,
+        policy_config: dict[str, Any] | None = None,
+        on_ptt_start: Callable[[], Awaitable[None]] | None = None,
+        on_ptt_stop: Callable[[], Awaitable[None]] | None = None,
+        stt_backend: str = "faster-whisper (base)",
+        tts_backend: str = "kokoro-onnx",
+        llm_backend: str = "llama.cpp + NIM",
+    ) -> None:
+        self.server = server
+        self.orchestrator = orchestrator
+        self.registry = registry
+        self.store = store
+        self.connectors = connectors
+        self.egress_gate = egress_gate
+        self.speaker = speaker
+        self.confirmer = confirmer
+        self.confirm_ui = confirm_ui
+        self.policy_config = policy_config or {}
+        self.on_ptt_start = on_ptt_start
+        self.on_ptt_stop = on_ptt_stop
+        self.stt_backend = stt_backend
+        self.tts_backend = tts_backend
+        self.llm_backend = llm_backend
+
+        self.mic_active = False
+        self.theme_mode: ThemeModeValue = "dark"
+        self.state: BridgeStateValue = "idle"
+        self._mic_rms = 0.0
+        self._tts_rms = 0.0
+        self._last_level_ts = 0.0
+        self._turn_lock = asyncio.Lock()
+        self._active_turns = 0
+        self._current_token: CancelToken | None = None
+        self._current_task: asyncio.Task[None] | None = None
+        self._background_tasks: set[asyncio.Task[None]] = set()
+
+        self.server.on_connect = self._on_client_connect
+        self.server.on_message = self._on_client_message
+
+    def _spawn(self, coro: Awaitable[None]) -> asyncio.Task[None]:
+        task = asyncio.ensure_future(coro)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+        return task
+
+    def _privacy_mode(self) -> PrivacyMode:
+        if self.egress_gate is not None:
+            mode = getattr(self.egress_gate, "current_mode", None)
+            if isinstance(mode, PrivacyMode):
+                return mode
+        raw = str(self.policy_config.get("defaults", {}).get("privacy_mode", "local_only")).lower()
+        return _LABEL_TO_MODE.get(raw, PrivacyMode.LOCAL_ONLY)
+
+    def emit_state(self, state: BridgeStateValue, status: str | None = None) -> None:
+        self.state = state
+        self.server.send(Envelope.build("state", StatePayload(state=state, status=status)))
+
+    def emit_rest_state(self) -> None:
+        self.emit_state("listening" if self.mic_active else "idle")
+
+    def emit_level(self, *, mic_rms: float | None = None, tts_rms: float | None = None, force: bool = False) -> None:
+        if mic_rms is not None:
+            self._mic_rms = max(0.0, min(1.0, float(mic_rms)))
+        if tts_rms is not None:
+            self._tts_rms = max(0.0, min(1.0, float(tts_rms)))
+        now = time.monotonic()
+        if not force and (now - self._last_level_ts) < (1.0 / 30.0):
+            return
+        self._last_level_ts = now
+        self.server.send(Envelope.build("level", LevelPayload(mic_rms=self._mic_rms, tts_rms=self._tts_rms)))
+
+    def emit_transcript(self, kind: str, text: str, utterance_id: str | None = None) -> None:
+        tk: Any = "final" if kind == "final" else "partial"
+        self.server.send(Envelope.build("transcript", TranscriptPayload(kind=tk, text=text, utterance_id=utterance_id)))
+
+    def emit_reply(self, text: str, turn_id: str | None = None) -> None:
+        self.server.send(Envelope.build("reply", ReplyPayload(text=text, turn_id=turn_id)))
+
+    def emit_error(self, code: str, user_message: str) -> None:
+        self.server.send(Envelope.build("error", ErrorPayload(code=code, user_message=user_message)))
+
+    def emit_memory_list(self) -> None:
+        items: list[MemoryItemPayload] = []
+        if self.store is not None:
+            for mem in self.store.list_all():
+                content = mem.get("content")
+                if isinstance(content, dict):
+                    display = "  ·  ".join(f"{str(k).replace('_', ' ').capitalize()}: {v}" for k, v in content.items())
+                elif isinstance(content, list):
+                    display = ", ".join(str(v) for v in content)
+                else:
+                    display = str(content)
+                items.append(
+                    MemoryItemPayload(
+                        id=str(mem["id"]),
+                        content=content,
+                        display=display,
+                        kind=str(mem.get("kind", "")),
+                        data_class=str(mem.get("data_class", "C0")),
+                        created_at=int(mem.get("created_at", 0)),
+                        tainted=bool(mem.get("tainted", False)),
+                    )
+                )
+        self.server.send(Envelope.build("memory.list", MemoryListPayload(items=items)))
+
+    def emit_capabilities_list(self) -> None:
+        items: list[CapabilityItemPayload] = []
+        if self.registry is not None:
+            for spec in self.registry.get_all_specs():
+                items.append(
+                    CapabilityItemPayload(
+                        id=spec.id,
+                        version=spec.version,
+                        summary=spec.summary,
+                        tier=spec.tier.value,
+                        network=spec.network,
+                        reversible=spec.reversible,
+                        modes=[m.value.lower() for m in spec.modes],
+                    )
+                )
+        self.server.send(Envelope.build("capabilities.list", CapabilitiesListPayload(items=items)))
+
+    def emit_connectors_list(self) -> None:
+        items: list[ConnectorItemPayload] = []
+        if self.connectors is not None:
+            for c in self.connectors.connectors.values():
+                items.append(
+                    ConnectorItemPayload(
+                        id=c.id,
+                        name=c.name,
+                        description=c.description,
+                        connected=bool(c.state.connected),
+                        detail=c.state.detail,
+                        error=c.state.error,
+                        fields=[
+                            {
+                                "key": f.key,
+                                "label": f.label,
+                                "placeholder": f.placeholder,
+                                "secret": f.secret,
+                                "optional": f.optional,
+                            }
+                            for f in c.fields
+                        ],
+                        note=c.note,
+                    )
+                )
+        self.server.send(Envelope.build("connectors.list", ConnectorsListPayload(items=items)))
+
+    def emit_settings_snapshot(self) -> None:
+        mode = self._privacy_mode()
+        mode_val, _ = _PRIVACY_LABELS[mode]
+        user_name = ""
+        needs_setup = False
+        if self.store is not None:
+            profile = self.store.read("user_profile")
+            if not profile:
+                needs_setup = True
+            elif isinstance(profile, dict):
+                user_name = str(profile.get("name", "")).strip().split(" ")[0]
+        self.server.send(
+            Envelope.build(
+                "settings.snapshot",
+                SettingsSnapshotPayload(
+                    privacy_mode=mode_val,
+                    user_name=user_name,
+                    needs_setup=needs_setup,
+                    mic_active=self.mic_active,
+                    stt_backend=self.stt_backend,
+                    tts_backend=self.tts_backend,
+                    llm_backend=self.llm_backend,
+                    theme_mode=self.theme_mode,
+                ),
+            )
+        )
+
+    def emit_privacy_mode(self) -> None:
+        mode_val, label = _PRIVACY_LABELS[self._privacy_mode()]
+        self.server.send(Envelope.build("privacy_mode", PrivacyModePayload(mode=mode_val, label=label)))
+
+    async def _on_client_connect(self) -> None:
+        self.emit_privacy_mode()
+        self.emit_settings_snapshot()
+        self.emit_capabilities_list()
+        self.emit_connectors_list()
+        self.emit_memory_list()
+        self.emit_rest_state()
+
+    async def _on_client_message(self, env: Envelope) -> None:
+        if env.type == "input.text":
+            msg = InputTextPayload.model_validate(env.payload)
+            await self.handle_input_text(msg.text)
+        elif env.type == "ptt.start":
+            if self.on_ptt_start is not None:
+                await self.on_ptt_start()
+            self.emit_state("listening")
+        elif env.type == "ptt.stop":
+            if self.on_ptt_stop is not None:
+                await self.on_ptt_stop()
+            self.emit_state("thinking")
+        elif env.type == "interrupt":
+            self.interrupt()
+        elif env.type == "confirm.response":
+            resp = ConfirmResponsePayload.model_validate(env.payload)
+            if self.confirm_ui is not None:
+                self.confirm_ui.resolve(resp.id, resp.approved)
+        elif env.type == "privacy_mode.set":
+            pm = PrivacyModeSetPayload.model_validate(env.payload)
+            new_mode = _LABEL_TO_MODE[pm.mode]
+            if self.egress_gate is not None:
+                self.egress_gate.current_mode = new_mode
+            self.emit_privacy_mode()
+            self.emit_settings_snapshot()
+        elif env.type == "memory.delete":
+            md = MemoryDeletePayload.model_validate(env.payload)
+            self._delete_memory(md.id)
+            self.emit_memory_list()
+        elif env.type == "settings.set":
+            ss = SettingsSetPayload.model_validate(env.payload)
+            self._apply_settings(ss.settings)
+            self.emit_settings_snapshot()
+        elif env.type == "auth.request":
+            ar = AuthRequestPayload.model_validate(env.payload)
+            await self._handle_auth_request(ar)
+
+    def _delete_memory(self, memory_id: str) -> None:
+        if self.store is None:
+            return
+        if hasattr(self.store, "delete"):
+            self.store.delete(memory_id)
+        elif hasattr(self.store, "conn"):
+            with self.store.conn:
+                self.store.conn.execute(
+                    "UPDATE memory SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL",
+                    (int(time.time()), memory_id),
+                )
+
+    def _apply_settings(self, updates: dict[str, Any]) -> None:
+        theme = updates.get("theme_mode")
+        if theme in ("dark", "light", "system"):
+            self.theme_mode = theme
+        onboarding = updates.get("onboarding")
+        if isinstance(onboarding, dict) and self.store is not None:
+            name = str(onboarding.get("name", "")).strip()
+            purpose = str(onboarding.get("purpose", "")).strip()
+            if name and purpose:
+                ctx = PolicyContext(
+                    session_id="setup",
+                    turn_id="setup-1",
+                    origin=Origin.SYSTEM,
+                    privacy_mode=PrivacyMode.LOCAL_ONLY,
+                    taint=frozenset(),
+                    settings={},
+                    recent=None,
+                )
+                self.store.write(
+                    memory_id="user_profile",
+                    content={"name": name, "purpose": purpose},
+                    kind="UserProfile",
+                    data_class=DataClass.C0,
+                    created_at=int(time.time()),
+                    ctx=ctx,
+                )
+
+    async def _handle_auth_request(self, req: AuthRequestPayload) -> None:
+        if self.connectors is None or not req.connector_id:
+            return
+        if req.action == "connect":
+            try:
+                await asyncio.to_thread(self.connectors.connect, req.connector_id, req.params)
+            except Exception as e:
+                self.emit_error("CONNECTOR_AUTH_FAILED", str(e))
+        elif req.action == "disconnect":
+            try:
+                await asyncio.to_thread(self.connectors.disconnect, req.connector_id)
+            except Exception as e:
+                self.emit_error("CONNECTOR_DISCONNECT_FAILED", str(e))
+        self.emit_connectors_list()
+        self.emit_capabilities_list()
+
+    async def handle_input_text(self, text: str) -> None:
+        cleaned = text.strip()
+        if not cleaned:
+            return
+        if self.confirmer is not None and self.confirmer.pending:
+            if self.confirmer.offer(cleaned):
+                self.emit_transcript("final", cleaned)
+            return
+        self._spawn(self.run_turn(cleaned, Origin.USER_TYPED))
+
+    def interrupt(self) -> None:
+        token, task = self._current_token, self._current_task
+        if self.speaker is not None:
+            self.speaker.stop()
+        if token is not None and not token.is_cancelled:
+            token.cancel()
+        if self.confirm_ui is not None:
+            self.confirm_ui.deny_all()
+        if self.confirmer is not None:
+            self.confirmer.cancel()
+        if task is not None and not task.done():
+            task.cancel()
+        self.emit_reply("Stopped.")
+        self.emit_rest_state()
+
+    async def run_turn(self, text: str, origin: Origin, *, allow_actions: bool = True) -> None:
+        if self.orchestrator is None:
+            self.emit_error("NO_ORCHESTRATOR", "Core orchestrator is not initialized.")
+            return
+        if self.speaker is not None:
+            self.speaker.stop()
+
+        self._active_turns += 1
+        token = CancelToken()
+        turn_id = f"turn-{secrets.token_hex(4)}"
+        try:
+            async with self._turn_lock:
+                self._current_token = token
+                self._current_task = asyncio.current_task()
+                self.emit_state("thinking")
+                ctx = PolicyContext(
+                    session_id="voice-session" if origin == Origin.USER_VOICE else "ui-session",
+                    turn_id=turn_id,
+                    origin=origin,
+                    privacy_mode=self._privacy_mode(),
+                    taint=frozenset(),
+                    settings={},
+                    recent=None,
+                )
+                result = await self.orchestrator.process_turn(text, ctx, token, allow_actions=allow_actions)
+                if token.is_cancelled:
+                    return
+                for event in result.audit_events:
+                    self.server.send(
+                        Envelope.build(
+                            "activity",
+                            ActivityPayload(
+                                id=str(uuid.uuid4()),
+                                ts=time.time(),
+                                stage=str(event.get("stage", "unknown")),
+                                capability=event.get("capability"),
+                                status=event.get("status") or event.get("verdict"),
+                                details=dict(event),
+                            ),
+                        )
+                    )
+                self.emit_reply(result.reply, turn_id=turn_id)
+                if self.speaker is not None:
+                    await self.speaker.say(result.reply, on_start=lambda: self.emit_state("speaking"))
+        except asyncio.CancelledError:
+            if not token.is_cancelled:
+                raise
+        except Exception as e:
+            logger.exception("Turn failed: %s", e)
+            self.emit_error("TURN_FAILED", "Sorry, something went wrong while handling that.")
+        finally:
+            if self._current_token is token:
+                self._current_token = None
+                self._current_task = None
+            self._active_turns -= 1
+            self.emit_rest_state()
+
+    async def shutdown(self) -> None:
+        for task in list(self._background_tasks):
+            if not task.done():
+                task.cancel()
+        if self._background_tasks:
+            await asyncio.gather(*self._background_tasks, return_exceptions=True)
+
+
+def build_headless_runtime(server: BridgeServer) -> BridgeCoreRuntime:
+    """Assemble full headless Rei core dependencies without PySide6 or qasync."""
+    from rei.audit.writer import AuditLogWriter
+    from rei.capabilities.builtin import register_builtin
+    from rei.capabilities.builtin.media import set_media_controller
+    from rei.capabilities.builtin.memory import set_memory_store
+    from rei.config.secrets import SecretManager
+    from rei.connectors import ConnectorManager
+    from rei.connectors.email import EmailConnector
+    from rei.connectors.music import MusicHub
+    from rei.connectors.spotify import SpotifyConnector
+    from rei.connectors.youtube import YouTubeConnector
+    from rei.core.executor import Executor
+    from rei.core.prompt_builder import PromptBuilder
+    from rei.egress.gate import EgressGate
+    from rei.egress.socket_guard import install_socket_guard
+    from rei.egress.stream import open_audio
+    from rei.host.verify import GrantVerifier
+    from rei.intents.parser import IntentParser
+    from rei.memory.store import MemoryStore
+    from rei.models.loader import ModelLoader
+    from rei.models.local_planner import LocalPlanner
+    from rei.models.nim_planner import CloudAssistedPlanner
+    from rei.models.router import ModelRouter
+    from rei.policy.config import load_policy_config
+    from rei.policy.engine import PolicyEngine
+    from rei.voice.aec import EchoCanceller
+    from rei.voice.player import MusicPlayer
+    from rei.voice.speaker import Speaker
+    from rei.voice.tts import TextToSpeech
+
+    install_socket_guard()
+    grant_key = secrets.token_bytes(32)
+    registry = CapabilityRegistry()
+    register_builtin(registry)
+
+    app_data = Path(os.getenv("APPDATA", ".")) / "Rei"
+    app_data.mkdir(parents=True, exist_ok=True)
+    store = MemoryStore(str(app_data / "rei.db"))
+    set_memory_store(store)
+
+    policy_path = Path("src/rei/policy/policy.toml")
+    if not policy_path.exists():
+        policy_path = Path(__file__).resolve().parents[1] / "policy" / "policy.toml"
+    policy_config_model = load_policy_config(str(policy_path))
+    egress_gate = EgressGate(policy_config_model, PrivacyMode.LOCAL_ONLY)
+
+    player = MusicPlayer(opener=lambda url, headers: open_audio(egress_gate, url, headers))
+    music = MusicHub()
+    connectors = ConnectorManager(
+        registry,
+        app_data / "connectors.json",
+        [
+            EmailConnector(egress_gate, SecretManager()),
+            YouTubeConnector(egress_gate, music, player),
+            SpotifyConnector(egress_gate, SecretManager(), music),
+        ],
+    )
+    set_media_controller(music.control)
+    egress_gate.connector_hosts = connectors.hosts
+    connectors.load()
+
+    model_loader = ModelLoader("models.lock")
+    try:
+        tts_model = model_loader.verify_and_get_path(Path("models"), "kokoro-v0_19.onnx")
+        tts = TextToSpeech(tts_model)
+        tts_name = "kokoro-onnx"
+    except Exception:
+        tts = TextToSpeech(None)
+        tts_name = "pyttsx3"
+
+    aec = EchoCanceller()
+    confirmer = VoiceConfirmer()
+
+    runtime_holder: dict[str, BridgeCoreRuntime] = {}
+
+    def on_tts_level(level: float) -> None:
+        rt = runtime_holder.get("rt")
+        if rt is not None:
+            rt.emit_level(tts_rms=level)
+
+    speaker = Speaker(tts, aec, on_level=on_tts_level)
+
+    def describe(intent: IntentProposal) -> str:
+        try:
+            phrase = registry.get_spec(intent.capability).confirm_template.format(**intent.args)
+        except Exception:
+            phrase = intent.capability
+        return phrase if len(phrase) <= 140 else phrase[:137] + "..."
+
+    defaults = policy_config_model.defaults
+    confirm_ui = BridgeConfirmationUI(
+        server.send,
+        confirmer=confirmer,
+        say=lambda txt: speaker.say(txt, on_start=lambda: runtime_holder["rt"].emit_state("speaking")),
+        describe=describe,
+        mic_active=lambda: runtime_holder["rt"].mic_active if "rt" in runtime_holder else False,
+        on_listen=lambda listening: (
+            runtime_holder["rt"].emit_state("listening" if listening else "thinking")
+            if "rt" in runtime_holder
+            else None
+        ),
+        registry=registry,
+        voice_window_s=float(defaults.voice_confirm_window_s),
+        click_window_s=float(defaults.confirm_timeout_s),
+    )
+
+    try:
+        cloud_model: Any = CloudAssistedPlanner(egress_gate, "meta/llama-3.2-11b-vision-instruct")
+    except Exception:
+        cloud_model = None
+    try:
+        model_path = model_loader.verify_and_get_path(Path("models"), "Llama-3.2-1B-Instruct-Q4_K_M.gguf")
+        local_model: Any = LocalPlanner(model_path, n_ctx=4096)
+    except Exception:
+        local_model = None
+
+    active_model = ModelRouter(cloud_model=cloud_model, local_model=local_model)
+    policy_config = policy_config_model.model_dump()
+    policy_engine = PolicyEngine(registry, policy_config, grant_key)
+    audit_writer = AuditLogWriter(app_data / "audit.jsonl")
+    orchestrator = Orchestrator(
+        model=active_model,
+        registry=registry,
+        policy_engine=policy_engine,
+        parser=IntentParser(),
+        prompt_builder=PromptBuilder(store=store),
+        confirmation_broker=ConfirmationBroker(confirm_ui),
+        executor=Executor(registry, GrantVerifier(registry, grant_key)),
+        audit=audit_writer,
+    )
+
+    rt = BridgeCoreRuntime(
+        server,
+        orchestrator=orchestrator,
+        registry=registry,
+        store=store,
+        connectors=connectors,
+        egress_gate=egress_gate,
+        speaker=speaker,
+        confirmer=confirmer,
+        confirm_ui=confirm_ui,
+        policy_config=policy_config,
+        tts_backend=tts_name,
+    )
+    runtime_holder["rt"] = rt
+    return rt
