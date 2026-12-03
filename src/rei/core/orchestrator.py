@@ -12,6 +12,7 @@ from rei.policy.grant import GrantToken
 from rei.core.cancellation import CancelToken
 from rei.core.prompt_builder import PromptBuilder
 from rei.models.adapter import ModelAdapter
+from rei.models.fast_path import propose_fast_path_json
 from rei.models.router import ModelRouter, Route
 from rei.models.formatter import FormatterError
 from rei.egress.anonymizer import Anonymizer, Vault
@@ -272,10 +273,18 @@ class Orchestrator:
         local_router: ModelRouter = router
 
         async def plan_locally() -> tuple[str, Vault | None]:
-            # The local model may see the raw utterance; nothing leaves the device
-            prompt = self.prompt_builder.build(utterance, specs)
+            # The local model may see the raw utterance; nothing leaves the device.
+            # Split static system+capabilities from dynamic user message so llama.cpp
+            # hits its KV prefix cache across turns.
+            system_prompt = self.prompt_builder.build_system_prefix(specs)
+            user_prompt = self.prompt_builder.build_user_prompt(utterance)
             schema = self.prompt_builder.planner_schema(specs)
-            return await local_router.generate_local(prompt, cancel_token, schema=schema), None
+            return await local_router.generate_local(
+                user_prompt,
+                cancel_token,
+                schema=schema,
+                system=system_prompt,
+            ), None
 
         if router.route(ctx.privacy_mode) is Route.LOCAL:
             return await plan_locally()
@@ -379,33 +388,11 @@ class Orchestrator:
             grounded = [max(grounded, key=lambda pair: pair[1])]
         return [i for i, _ in grounded]
 
-    _MEDIA_SHORTCUT = re.compile(
-        r"^(?:(?:please|can you|could you)\s+)?"
-        r"(pause|stop|resume|continue|unpause|play|next|skip|previous|go back)"
-        r"(?:\s+(?:the|this|that|my))?(?:\s+(?:music|song|track|playback|it|audio))?"
-        r"(?:\s+please)?[\s.!?]*$",
-        re.IGNORECASE,
-    )
-    _MEDIA_ACTIONS = {"pause": "pause", "stop": "stop", "resume": "play", "continue": "play",
-                      "unpause": "play", "play": "play", "next": "next", "skip": "next",
-                      "previous": "prev", "go back": "prev"}
-
     def _shortcut(self, utterance: str) -> str | None:
-        """Plan for commands too simple to need a model, e.g. "pause the music",
-        "next song", "stop". Returns planner-style JSON, or None."""
-        match = self._MEDIA_SHORTCUT.match(utterance.strip())
-        if not match:
-            return None
-        try:
-            spec = self.registry.get_spec("media.control")
-        except Exception:
-            return None
-        import json
-        action = self._MEDIA_ACTIONS[match.group(1).lower()]
-        return json.dumps({"reply": "", "intents": [{
-            "type": "intent", "capability": spec.id, "capability_version": spec.version,
-            "args": {"action": action}, "rationale": "media shortcut",
-        }]})
+        """Deterministic fast path for unambiguous commands ("pause", "volume 50",
+        "open notepad", "lock screen", etc.). Emits IntentProposal JSON only;
+        never executes directly. Returns None when the LLM planner is needed."""
+        return propose_fast_path_json(utterance, self.registry)
 
     def _parse(self, raw_output: str) -> list[IntentProposal]:
         try:

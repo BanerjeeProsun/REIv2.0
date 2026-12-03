@@ -1,11 +1,71 @@
 [
     {
-        "name": "kokoro-v0_19.onnx",
-        "sha256": "dece567789190ebe987bd245d95c09d5ac86de28ff0c325c2e3faaf3de04442c"
-    },
-    {
         "name": "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
         "sha256": "6f85a640a97cf2bf5b8e764087b1e83da0fdb51d7c9fab7d0fece9385611df83"
+    },
+    {
+        "name": "Qwen3-TTS-12Hz-0.6B-CustomVoice/config.json",
+        "sha256": "81aca2b6fac304944d8acf345272d8a9a727d5fc2e2e66b222ab4729340c7455"
+    },
+    {
+        "name": "Qwen3-TTS-12Hz-0.6B-CustomVoice/generation_config.json",
+        "sha256": "f1b90b4513f3b34c62851049e2492d7b4c5940daf1276f89c82b8ef04127f3aa"
+    },
+    {
+        "name": "Qwen3-TTS-12Hz-0.6B-CustomVoice/merges.txt",
+        "sha256": "599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3"
+    },
+    {
+        "name": "Qwen3-TTS-12Hz-0.6B-CustomVoice/model.safetensors",
+        "sha256": "bc3c7e785eb961179c25450d1acff03f839e0002f2f3a5aeb67b5735c0fa2adb"
+    },
+    {
+        "name": "Qwen3-TTS-12Hz-0.6B-CustomVoice/preprocessor_config.json",
+        "sha256": "efdde1022ea9d76928bf7a9cd53139138f5ba2e466e837f08f6105ab1af1c119"
+    },
+    {
+        "name": "Qwen3-TTS-12Hz-0.6B-CustomVoice/speech_tokenizer/config.json",
+        "sha256": "ee65bb901c876664ab8707c487157aa1a6ee57c65969b28fb5ec9dc211e68167"
+    },
+    {
+        "name": "Qwen3-TTS-12Hz-0.6B-CustomVoice/speech_tokenizer/configuration.json",
+        "sha256": "6bc26d64eb5024b4d1dab5a52371958b429256d6c9d59787f1f5294a54e0cebd"
+    },
+    {
+        "name": "Qwen3-TTS-12Hz-0.6B-CustomVoice/speech_tokenizer/model.safetensors",
+        "sha256": "836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258"
+    },
+    {
+        "name": "Qwen3-TTS-12Hz-0.6B-CustomVoice/speech_tokenizer/preprocessor_config.json",
+        "sha256": "fcb3805e597e786d4067706e602f6688524640f8d3396790e2e09b5942fcbdfb"
+    },
+    {
+        "name": "Qwen3-TTS-12Hz-0.6B-CustomVoice/tokenizer_config.json",
+        "sha256": "dc3c31c3bdaedd5016382bb3cbe07323026775ad51f5a4fb564505992ae4a670"
+    },
+    {
+        "name": "Qwen3-TTS-12Hz-0.6B-CustomVoice/vocab.json",
+        "sha256": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
+    },
+    {
+        "name": "Qwen3-TTS-Tokenizer-12Hz/config.json",
+        "sha256": "ee65bb901c876664ab8707c487157aa1a6ee57c65969b28fb5ec9dc211e68167"
+    },
+    {
+        "name": "Qwen3-TTS-Tokenizer-12Hz/configuration.json",
+        "sha256": "6bc26d64eb5024b4d1dab5a52371958b429256d6c9d59787f1f5294a54e0cebd"
+    },
+    {
+        "name": "Qwen3-TTS-Tokenizer-12Hz/model.safetensors",
+        "sha256": "836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258"
+    },
+    {
+        "name": "Qwen3-TTS-Tokenizer-12Hz/preprocessor_config.json",
+        "sha256": "fcb3805e597e786d4067706e602f6688524640f8d3396790e2e09b5942fcbdfb"
+    },
+    {
+        "name": "kokoro-v0_19.onnx",
+        "sha256": "dece567789190ebe987bd245d95c09d5ac86de28ff0c325c2e3faaf3de04442c"
     },
     {
         "name": "silero_vad.onnx",

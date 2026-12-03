@@ -36,6 +36,15 @@ def _gate(text: str, **state: object) -> str:
     return gate_voice(text, **defaults)  # type: ignore[arg-type]
 
 
+def test_barge_in_setting_gates_non_stop_utterances_during_playback() -> None:
+    # Default off: non-stop speech during playback is dropped
+    assert _gate("open notepad", rei_talking=True, spoken="Here is the weather.") == "drop"
+    # Enabled: non-echo speech routes through to start the interrupting turn
+    assert _gate("open notepad", rei_talking=True, spoken="Here is the weather.", barge_in_enabled=True) == "route"
+    # Echo is still dropped even when barge-in is enabled
+    assert _gate("the weather", rei_talking=True, spoken="Here is the weather.", barge_in_enabled=True) == "drop"
+
+
 def test_noise_while_thinking_is_dropped() -> None:
     assert _gate("thank you for", turn_active=True) == "drop"
     assert _gate("what time is it", turn_active=True) == "drop"

@@ -47,18 +47,17 @@ class PromptBuilder:
             return {"USER_NAME": profile["name"]}
         return {}
 
-    def build(
+    def build_system_prefix(self, capabilities: list[CapabilitySpec]) -> str:
+        """Static system prompt + capabilities block, suited for KV prefix caching."""
+        cap_block = self._format_capabilities(capabilities)
+        return f"{self.SYSTEM_PREFIX}\nAvailable capabilities:\n{cap_block}"
+
+    def build_user_prompt(
         self,
         utterance: str,
-        capabilities: list[CapabilitySpec],
         scrub: Callable[[str], str] | None = None,
     ) -> str:
-        """Build the planner prompt.
-
-        scrub, when given, is applied to the memory block so that memories sent
-        to a cloud planner are anonymized the same way as the utterance.
-        """
-        cap_block = self._format_capabilities(capabilities)
+        """Dynamic per-turn memory + utterance portion of the prompt."""
         memory_block = ""
         if self.store:
             try:
@@ -71,14 +70,22 @@ class PromptBuilder:
                     memory_block = f"Long-term Memories:\n{memory_json}\n\n"
             except AttributeError:
                 pass
+        return f"{memory_block}User said: {utterance}\n\nRespond with JSON:"
 
-        return (
-            f"{self.SYSTEM_PREFIX}\n"
-            f"Available capabilities:\n{cap_block}\n\n"
-            f"{memory_block}"
-            f"User said: {utterance}\n\n"
-            f"Respond with JSON:"
-        )
+    def build(
+        self,
+        utterance: str,
+        capabilities: list[CapabilitySpec],
+        scrub: Callable[[str], str] | None = None,
+    ) -> str:
+        """Build the planner prompt.
+
+        scrub, when given, is applied to the memory block so that memories sent
+        to a cloud planner are anonymized the same way as the utterance.
+        """
+        system = self.build_system_prefix(capabilities)
+        user = self.build_user_prompt(utterance, scrub=scrub)
+        return f"{system}\n\n{user}"
 
     # JSON-schema keywords the llama.cpp grammar converter handles reliably.
     # String length bounds are left out on purpose: large ones (e.g. a 2048-char

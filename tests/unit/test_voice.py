@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 from rei.voice.aec import EchoCanceller
 from rei.voice.capture import AudioCapture
-from rei.voice.loop import MIN_VOICED_CHUNKS, ONSET_CHUNKS, VoiceLoop
+from rei.voice.loop import END_SILENCE_S, MIN_VOICED_CHUNKS, ONSET_CHUNKS, PREROLL_CHUNKS, VoiceLoop
 
 
 class FakeCapture:
@@ -135,3 +135,35 @@ async def test_audio_capture_start_stop() -> None:
         await capture.stop()
     except Exception as e:
         pytest.skip(f"Audio device not available: {e}")
+
+
+def test_vad_endpoint_silence_tuned_without_clipping() -> None:
+    assert 0.3 <= END_SILENCE_S <= 0.4
+    assert PREROLL_CHUNKS >= 8  # keeps >=240ms preroll before speech onset
+
+
+@pytest.mark.asyncio
+async def test_barge_in_setting_default_off_and_fires_when_enabled() -> None:
+    aec = EchoCanceller()
+    aec.mark_playback_active(True)
+    barge_calls: list[bool] = []
+
+    loop_off = VoiceLoop(
+        FakeCapture(), LoudIsSpeechVAD(), FakeSTT(), aec,  # type: ignore[arg-type]
+        on_utterance=lambda _t, _d: None,
+        on_barge_in=lambda: barge_calls.append(True),
+    )
+    assert loop_off.barge_in_enabled is False
+    for _ in range(ONSET_CHUNKS):
+        await loop_off.process_chunk(_chunk(0.3))
+    assert barge_calls == []
+
+    loop_on = VoiceLoop(
+        FakeCapture(), LoudIsSpeechVAD(), FakeSTT(), aec,  # type: ignore[arg-type]
+        on_utterance=lambda _t, _d: None,
+        barge_in_enabled=True,
+        on_barge_in=lambda: barge_calls.append(True),
+    )
+    for _ in range(ONSET_CHUNKS):
+        await loop_on.process_chunk(_chunk(0.3))
+    assert barge_calls == [True]

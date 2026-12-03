@@ -34,17 +34,22 @@ def is_echo(heard: str, spoken: str) -> bool:
 
 
 def gate_voice(text: str, *, rei_talking: bool, turn_active: bool,
-               confirm_pending: bool, spoken: str) -> str:
+               confirm_pending: bool, spoken: str,
+               barge_in_enabled: bool = False) -> str:
     """Decide what a transcribed utterance may do.
 
     "interrupt": stop the running turn. "drop": ignore it. "route": handle it
     normally (new turn, confirmation answer, music wake word...).
     """
     if rei_talking:
-        # Without real echo cancellation only a short "stop" counts while Rei
-        # talks, and never Rei's own words coming back through the mic.
-        # Confirmations are never answered from this window either.
-        return "interrupt" if is_stop_command(text) and not is_echo(text, spoken) else "drop"
+        if is_echo(text, spoken):
+            return "drop"
+        if is_stop_command(text):
+            return "interrupt"
+        # Barge-in is behind a setting (default off until tested with software AEC)
+        if barge_in_enabled and not confirm_pending:
+            return "route"
+        return "drop"
     if turn_active and not confirm_pending:
         # Rei is thinking: background noise and chatter must not start turns
         return "interrupt" if is_stop_command(text) else "drop"
