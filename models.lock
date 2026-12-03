@@ -68,10 +68,6 @@
         "sha256": "dece567789190ebe987bd245d95c09d5ac86de28ff0c325c2e3faaf3de04442c"
     },
     {
-        "name": "silero_vad.onnx",
-        "sha256": "1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3"
-    },
-    {
         "name": "voices.bin",
         "sha256": "14cb6186c99e4f6016871405f62046c5df863ae27465cbdc4ee08be7dd703acd"
     },
