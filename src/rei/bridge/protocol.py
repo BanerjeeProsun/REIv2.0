@@ -15,7 +15,7 @@ TranscriptKind = Literal["partial", "final"]
 ConfirmMode = Literal["voice_or_click", "click", "click_with_review"]
 PrivacyModeValue = Literal["local_only", "local_plus_web", "cloud_assisted"]
 ThemeModeValue = Literal["dark", "light", "system"]
-AuthActionValue = Literal["connect", "disconnect", "refresh"]
+AuthActionValue = Literal["connect", "disconnect", "refresh", "unlock"]
 
 SERVER_TO_UI_TYPES: frozenset[str] = frozenset({
     "state",
@@ -184,6 +184,7 @@ class SettingsSnapshotPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
     privacy_mode: PrivacyModeValue
     user_name: str
+    display_name: str = "Prosun"
     needs_setup: bool
     mic_active: bool
     stt_backend: str

@@ -83,7 +83,7 @@ Every WebSocket text frame in both directions is a JSON object matching:
 | `memory.list` | `{"items": [{"id": str, "content": any, "display": str, "kind": str, "data_class": str, "created_at": int, "tainted": bool}]}` | Full decrypted snapshot of persisted DPAPI memories. |
 | `capabilities.list` | `{"items": [{"id": str, "version": int, "summary": str, "tier": str, "network": bool, "reversible": bool, "modes": list[str]}]}` | Currently registered capability specs (`R0`–`R4`). |
 | `connectors.list` | `{"items": [{"id": str, "name": str, "description": str, "connected": bool, "detail": str, "error": str, "fields": list[object], "note": str}]}` | Configured connector states and form field descriptors. |
-| `settings.snapshot` | `{"privacy_mode": "local_only" \| "local_plus_web" \| "cloud_assisted", "user_name": str, "needs_setup": bool, "mic_active": bool, "stt_backend": str, "tts_backend": str, "llm_backend": str, "theme_mode"?: "dark" \| "light" \| "system", "now_playing"?: object}` | Authoritative settings & runtime capabilities snapshot. |
+| `settings.snapshot` | `{"privacy_mode": "local_only" \| "local_plus_web" \| "cloud_assisted", "user_name": str, "display_name": str, "needs_setup": bool, "mic_active": bool, "stt_backend": str, "tts_backend": str, "llm_backend": str, "theme_mode"?: "dark" \| "light" \| "system", "now_playing"?: object}` | Authoritative settings & runtime capabilities snapshot (`display_name` defaults to `"Prosun"`). |
 | `privacy_mode` | `{"mode": "local_only" \| "local_plus_web" \| "cloud_assisted", "label": str}` | Broadcast whenever active privacy mode changes. |
 | `auth.state` | `{"authenticated": bool, "reason"?: str}` | Bridge session authentication state (`true` after valid `hello`). |
 | `error` | `{"code": str, "user_message": str}` | Recoverable user-facing error notification (never leaks raw secrets). |
@@ -102,8 +102,13 @@ Every WebSocket text frame in both directions is a JSON object matching:
 | `confirm.response` | `{"id": str, "approved": bool}` | User decision for a pending `confirm.request`. |
 | `privacy_mode.set` | `{"mode": "local_only" \| "local_plus_web" \| "cloud_assisted"}` | Apply a user-confirmed privacy mode change to `EgressGate` and future `PolicyContext`s. |
 | `memory.delete` | `{"id": str}` | Soft-delete or remove a memory entry by ID and push updated `memory.list`. |
-| `settings.set` | `{"settings": object}` | Update mutable core settings (e.g. `theme_mode`, `onboarding`: `{"name": str, "purpose": str}`, `player_command`: `{"command": str}`). |
-| `auth.request` | `{"action": "connect" \| "disconnect" \| "refresh", "connector_id"?: str, "params"?: object}` | Connect, disconnect, or refresh a connector (e.g. Email, YouTube, Spotify) or re-authenticate session state. |
+| `settings.set` | `{"settings": object}` | Update mutable core settings (e.g. `theme_mode`, `display_name`, `onboarding`: `{"name": str, "purpose": str}`, `player_command`: `{"command": str}`). |
+| `auth.request` | `{"action": "connect" \| "disconnect" \| "refresh" \| "unlock", "connector_id"?: str, "params"?: object}` | Unlock a `locked` session via Windows Hello (`"unlock"`), or connect/disconnect/refresh a connector (`Email`, `YouTube`, `Spotify`). |
+
+### 5.1 Backend-Enforced Session Lock (`locked`)
+- When session authentication (`WindowsHelloAuth`) is enabled, `rei-core` starts in `state: "locked"` and emits `auth.state(authenticated: false, reason: "Session locked")` on client connect (withholding data snapshots until unlocked).
+- While `locked`, the core rejects all UI->Python messages except `hello` and `auth.request` (`action == "unlock"`) with `error(code: "SESSION_LOCKED", user_message: ...)`.
+- On `auth.request(action: "unlock")`, core awaits `session_auth.verify(...)`. If unavailable or denied, core stays `locked` and emits `auth.state(authenticated: false, reason: ...)` + `error` (no silent bypass). On success, core emits `auth.state(authenticated: true)`, initial snapshots + rest state, and speaks **only** `display_name` (default `"Prosun"`).
 
 ---
 
