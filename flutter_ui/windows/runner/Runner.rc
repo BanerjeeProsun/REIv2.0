@@ -89,13 +89,13 @@ BEGIN
     BEGIN
         BLOCK "040904e4"
         BEGIN
-            VALUE "CompanyName", "com.example" "\0"
-            VALUE "FileDescription", "rei_ui" "\0"
+            VALUE "CompanyName", "BanerjeeProsun" "\0"
+            VALUE "FileDescription", "Rei v3.0 AI Assistant" "\0"
             VALUE "FileVersion", VERSION_AS_STRING "\0"
             VALUE "InternalName", "rei_ui" "\0"
-            VALUE "LegalCopyright", "Copyright (C) 2026 com.example. All rights reserved." "\0"
+            VALUE "LegalCopyright", "Copyright (C) 2026 BanerjeeProsun. All rights reserved." "\0"
             VALUE "OriginalFilename", "rei_ui.exe" "\0"
-            VALUE "ProductName", "rei_ui" "\0"
+            VALUE "ProductName", "Rei" "\0"
             VALUE "ProductVersion", VERSION_AS_STRING "\0"
         END
     END

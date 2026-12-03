@@ -1,7 +1,7 @@
 [project]
 name = "rei"
 version = "3.0.0"
-description = "Rei v2.0 Architecture Bible Implementation"
+description = "Rei v3.0 Local-First Windows AI Assistant"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
