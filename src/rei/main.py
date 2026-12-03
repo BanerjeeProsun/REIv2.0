@@ -41,7 +41,7 @@ for _stream in (sys.stdout, sys.stderr):
         _stream.reconfigure(encoding="utf-8", errors="replace")
 
 def create_orchestrator(ui: 'ReiUI', registry: Any, store: Any, policy_config_model: Any, grant_key: bytes,
-                        ui_client: Any, egress_gate: Any) -> Orchestrator:
+                        ui_client: Any, egress_gate: Any, audit: Any = None) -> Orchestrator:
     policy_config = policy_config_model.model_dump()
     policy_engine = PolicyEngine(registry, policy_config, grant_key)
 
@@ -77,6 +77,7 @@ def create_orchestrator(ui: 'ReiUI', registry: Any, store: Any, policy_config_mo
         prompt_builder=PromptBuilder(store=store),
         confirmation_broker=ConfirmationBroker(ui_client),
         executor=Executor(registry, GrantVerifier(registry, grant_key)),
+        audit=audit,
     )
     orchestrator.egress_gate = egress_gate  # type: ignore[attr-defined]
     return orchestrator
@@ -146,11 +147,21 @@ def main() -> None:
 
     # One egress gate for everything that talks to the network. Connectors add
     # only the hosts of services the user has connected.
+    import inspect
+    from rei.audit.writer import AuditLogWriter
+    from rei.capabilities.builtin import files as files_cap
     from rei.egress.gate import EgressGate
     from rei.connectors import ConnectorManager
     from rei.connectors.email import EmailConnector
     from rei.config.secrets import SecretManager
-    egress_gate = EgressGate(policy_config_model, PrivacyMode.LOCAL_ONLY)
+    audit_writer = AuditLogWriter(app_data / "audit.jsonl")
+    if "audit" in inspect.signature(EgressGate.__init__).parameters:
+        egress_gate = EgressGate(policy_config_model, PrivacyMode.LOCAL_ONLY, audit=audit_writer)  # type: ignore[call-arg]
+    else:
+        egress_gate = EgressGate(policy_config_model, PrivacyMode.LOCAL_ONLY)
+    set_files_gate = getattr(files_cap, "set_egress_gate", None)
+    if callable(set_files_gate):
+        set_files_gate(egress_gate)
 
     # Music: an in-app player (YouTube via yt-dlp) and Spotify, behind one "music.play"
     from rei.connectors.music import MusicHub
@@ -229,7 +240,9 @@ def main() -> None:
         voice_window_s=float(defaults.voice_confirm_window_s),
         click_window_s=float(defaults.confirm_timeout_s),
     )
-    orchestrator = create_orchestrator(ui, registry, store, policy_config_model, grant_key, ui_client, egress_gate)
+    orchestrator = create_orchestrator(
+        ui, registry, store, policy_config_model, grant_key, ui_client, egress_gate, audit=audit_writer
+    )
 
     MODES = {
         "Local Only": PrivacyMode.LOCAL_ONLY,

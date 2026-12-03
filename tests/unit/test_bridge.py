@@ -711,3 +711,156 @@ def test_rei_core_console_script_entrypoint() -> None:
     lines = [line for line in proc.stdout.strip().splitlines() if line.strip()]
     assert len(lines) == 1
     assert json.loads(lines[0])["port"] > 0
+
+
+@pytest.mark.asyncio
+async def test_session_lock_enforced_until_unlock_and_speaks_display_name_only() -> None:
+    token = secrets.token_hex(32)
+    spoken: list[str] = []
+
+    class _FakeSpeaker:
+        def stop(self) -> None:
+            pass
+
+        async def say(self, text: str, **_kwargs: Any) -> None:
+            spoken.append(text)
+
+    class _FakeAuth:
+        def __init__(self, should_pass: bool) -> None:
+            self.should_pass = should_pass
+
+        async def verify(self, _message: str = "Unlock Rei") -> Any:
+            if self.should_pass:
+                return type("_Res", (), {"authenticated": True, "reason": ""})()
+            return type("_Res", (), {"authenticated": False, "reason": "Hello cancelled"})()
+
+    # 1. Fail closed when session_auth is None and start_locked=True (no silent bypass)
+    server1 = BridgeServer(token=token)
+    rt1 = BridgeCoreRuntime(server1, session_auth=None, start_locked=True, speaker=_FakeSpeaker())
+    port1 = await server1.start()
+    try:
+        c1 = await _TestWSClient.connect(port1)
+        await c1.send_envelope("hello", {"token": token})
+        auth1 = await c1.recv_envelope()
+        st1 = await c1.recv_envelope()
+        auth_locked = await c1.recv_envelope()
+        assert auth1.payload == {"authenticated": True}
+        assert st1.type == "state" and st1.payload["state"] == "locked"
+        assert auth_locked.type == "auth.state" and auth_locked.payload["authenticated"] is False
+
+        # Non-unlock messages rejected while locked
+        await c1.send_envelope("input.text", {"text": "open notepad"})
+        err1 = await c1.recv_envelope()
+        assert err1.type == "error" and err1.payload["code"] == "SESSION_LOCKED"
+
+        # Unlock with unavailable verifier stays locked
+        await c1.send_envelope("auth.request", {"action": "unlock"})
+        auth_fail = await c1.recv_envelope()
+        err_unavail = await c1.recv_envelope()
+        st_still_locked = await c1.recv_envelope()
+        assert auth_fail.payload["authenticated"] is False
+        assert err_unavail.payload["code"] == "AUTH_UNAVAILABLE"
+        assert st_still_locked.payload["state"] == "locked"
+        assert rt1.locked is True
+        await c1.close()
+        await rt1.shutdown()
+    finally:
+        await server1.stop()
+
+    # 2. Failed verify stays locked; successful verify unlocks and speaks ONLY display_name
+    fake_auth = _FakeAuth(should_pass=False)
+    server2 = BridgeServer(token=token)
+    rt2 = BridgeCoreRuntime(server2, session_auth=fake_auth, start_locked=True, speaker=_FakeSpeaker())
+    port2 = await server2.start()
+    try:
+        c2 = await _TestWSClient.connect(port2)
+        await c2.send_envelope("hello", {"token": token})
+        for _ in range(3):
+            await c2.recv_envelope()
+
+        await c2.send_envelope("auth.request", {"action": "unlock"})
+        auth_fail2 = await c2.recv_envelope()
+        err_fail2 = await c2.recv_envelope()
+        st_locked2 = await c2.recv_envelope()
+        assert auth_fail2.payload["authenticated"] is False
+        assert err_fail2.payload["code"] == "AUTH_FAILED"
+        assert st_locked2.payload["state"] == "locked"
+        assert spoken == []
+
+        fake_auth.should_pass = True
+        await c2.send_envelope("auth.request", {"action": "unlock"})
+        unlocked_types: list[str] = []
+        for _ in range(7):
+            env = await c2.recv_envelope()
+            unlocked_types.append(env.type)
+        assert "auth.state" in unlocked_types
+        assert "settings.snapshot" in unlocked_types
+        assert rt2.locked is False
+        await asyncio.sleep(0.05)
+        assert spoken == ["Prosun"]
+        await c2.close()
+        await rt2.shutdown()
+    finally:
+        await server2.stop()
+
+
+@pytest.mark.asyncio
+async def test_audit_subscribe_and_replay_activity() -> None:
+    token = secrets.token_hex(32)
+    server = BridgeServer(token=token)
+
+    class _FakeAudit:
+        def __init__(self) -> None:
+            self.subs: list[Any] = []
+            self.records = [
+                {"ts": "2026-12-03T10:00:00Z", "event": "execute", "capability": "apps.open", "status": "success"}
+            ]
+
+        def subscribe(self, cb: Any) -> None:
+            self.subs.append(cb)
+
+        def unsubscribe(self, cb: Any) -> None:
+            if cb in self.subs:
+                self.subs.remove(cb)
+
+        def read_recent(self, limit: int = 50) -> list[dict[str, Any]]:
+            return self.records[-limit:]
+
+        def to_activity(self, rec: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "id": "act-1",
+                "ts": rec["ts"],
+                "stage": rec["event"],
+                "capability": rec.get("capability"),
+                "status": rec.get("status"),
+                "summary": "Opened app",
+                "details": rec,
+            }
+
+    audit = _FakeAudit()
+    runtime = BridgeCoreRuntime(server, audit=audit)
+    assert len(audit.subs) == 1
+
+    port = await server.start()
+    try:
+        client = await _TestWSClient.connect(port)
+        await client.send_envelope("hello", {"token": token})
+        seen: list[Envelope] = []
+        for _ in range(8):
+            seen.append(await client.recv_envelope())
+        replayed = [e for e in seen if e.type == "activity"]
+        assert len(replayed) == 1
+        assert replayed[0].payload["capability"] == "apps.open"
+        assert replayed[0].payload["summary"] == "Opened app"
+
+        # Live audit event pushed from callback
+        audit.subs[0]({"ts": 1733220000.0, "event": "egress_allow", "status": "ok"})
+        live_env = await client.recv_envelope()
+        assert live_env.type == "activity"
+        assert live_env.payload["stage"] == "egress_allow"
+
+        await client.close()
+        await runtime.shutdown()
+        assert audit.subs == []
+    finally:
+        await server.stop()

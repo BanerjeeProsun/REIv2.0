@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
+import inspect
 import logging
 import os
 import secrets
 import time
 import uuid
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from rei.bridge.protocol import (
     ActivityPayload,
+    AuthRequestPayload,
+    AuthStatePayload,
     BridgeStateValue,
     CapabilitiesListPayload,
     CapabilityItemPayload,
@@ -37,7 +42,6 @@ from rei.bridge.protocol import (
     StatePayload,
     ThemeModeValue,
     TranscriptPayload,
-    AuthRequestPayload,
 )
 from rei.bridge.websocket import BridgeServer
 from rei.capabilities.registry import CapabilityRegistry
@@ -203,6 +207,10 @@ class BridgeCoreRuntime:
         stt_backend: str = "faster-whisper (base)",
         tts_backend: str = "kokoro-onnx",
         llm_backend: str = "llama.cpp + NIM",
+        session_auth: Any = None,
+        start_locked: bool | None = None,
+        display_name: str = "Prosun",
+        audit: Any = None,
     ) -> None:
         self.server = server
         self.orchestrator = orchestrator
@@ -219,10 +227,16 @@ class BridgeCoreRuntime:
         self.stt_backend = stt_backend
         self.tts_backend = tts_backend
         self.llm_backend = llm_backend
+        self.session_auth = session_auth
+        self.locked = bool(start_locked) if start_locked is not None else (session_auth is not None)
+        self.display_name = (display_name or "Prosun").strip() or "Prosun"
+        self.audit = audit
+        self._audit_subscribed = False
+        self._audit_listener: Callable[[dict[str, Any]], None] | None = None
 
         self.mic_active = False
         self.theme_mode: ThemeModeValue = "dark"
-        self.state: BridgeStateValue = "idle"
+        self.state: BridgeStateValue = "locked" if self.locked else "idle"
         self._mic_rms = 0.0
         self._tts_rms = 0.0
         self._last_level_ts = 0.0
@@ -231,9 +245,31 @@ class BridgeCoreRuntime:
         self._current_token: CancelToken | None = None
         self._current_task: asyncio.Task[None] | None = None
         self._background_tasks: set[asyncio.Task[None]] = set()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        try:
+            self._loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._loop = None
 
         self.server.on_connect = self._on_client_connect
         self.server.on_message = self._on_client_message
+        self._subscribe_audit()
+
+    def _subscribe_audit(self) -> None:
+        subscribe = getattr(self.audit, "subscribe", None)
+        if not callable(subscribe):
+            return
+
+        def _on_record(record: dict[str, Any]) -> None:
+            loop = self._loop
+            if loop is not None and not loop.is_closed():
+                loop.call_soon_threadsafe(self.emit_activity_record, record)
+            else:
+                self.emit_activity_record(record)
+
+        self._audit_listener = _on_record
+        subscribe(_on_record)
+        self._audit_subscribed = True
 
     def _spawn(self, coro: Awaitable[None]) -> asyncio.Task[None]:
         task = asyncio.ensure_future(coro)
@@ -254,6 +290,9 @@ class BridgeCoreRuntime:
         self.server.send(Envelope.build("state", StatePayload(state=state, status=status)))
 
     def emit_rest_state(self) -> None:
+        if self.locked:
+            self.emit_state("locked")
+            return
         self.emit_state("listening" if self.mic_active else "idle")
 
     def emit_level(self, *, mic_rms: float | None = None, tts_rms: float | None = None, force: bool = False) -> None:
@@ -362,6 +401,7 @@ class BridgeCoreRuntime:
                 SettingsSnapshotPayload(
                     privacy_mode=mode_val,
                     user_name=user_name,
+                    display_name=self.display_name,
                     needs_setup=needs_setup,
                     mic_active=self.mic_active,
                     stt_backend=self.stt_backend,
@@ -376,15 +416,70 @@ class BridgeCoreRuntime:
         mode_val, label = _PRIVACY_LABELS[self._privacy_mode()]
         self.server.send(Envelope.build("privacy_mode", PrivacyModePayload(mode=mode_val, label=label)))
 
-    async def _on_client_connect(self) -> None:
+    def _parse_ts(self, raw_ts: Any) -> float:
+        if isinstance(raw_ts, (int, float)):
+            return float(raw_ts)
+        if isinstance(raw_ts, str):
+            try:
+                return datetime.fromisoformat(raw_ts.replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                pass
+        return time.time()
+
+    def emit_activity_record(self, record: dict[str, Any]) -> None:
+        to_activity = getattr(self.audit, "to_activity", None)
+        data = to_activity(record) if callable(to_activity) else record
+        if not isinstance(data, dict):
+            return
+        raw_details = data.get("details")
+        details: dict[str, Any] = dict(raw_details) if isinstance(raw_details, dict) else dict(data)
+        payload = ActivityPayload(
+            id=str(data.get("id") or uuid.uuid4()),
+            ts=self._parse_ts(data.get("ts")),
+            stage=str(data.get("stage") or data.get("event") or "unknown"),
+            capability=data.get("capability"),
+            status=data.get("status") or data.get("verdict"),
+            summary=data.get("summary"),
+            details=details,
+        )
+        self.server.send(Envelope.build("activity", payload))
+
+    def _emit_initial_snapshots(self) -> None:
         self.emit_privacy_mode()
         self.emit_settings_snapshot()
         self.emit_capabilities_list()
         self.emit_connectors_list()
         self.emit_memory_list()
+        read_recent = getattr(self.audit, "read_recent", None)
+        if callable(read_recent):
+            try:
+                for rec in read_recent(limit=50):
+                    if isinstance(rec, dict):
+                        self.emit_activity_record(rec)
+            except Exception:
+                logger.debug("Failed to replay recent audit records", exc_info=True)
         self.emit_rest_state()
 
+    async def _on_client_connect(self) -> None:
+        if self._loop is None:
+            self._loop = asyncio.get_running_loop()
+        if self.locked:
+            self.emit_state("locked", "Authentication required")
+            auth_payload = AuthStatePayload(authenticated=False, reason="Session locked")
+            self.server.send(Envelope.build("auth.state", auth_payload))
+            return
+        self._emit_initial_snapshots()
+
     async def _on_client_message(self, env: Envelope) -> None:
+        if self.locked:
+            if env.type == "auth.request":
+                ar = AuthRequestPayload.model_validate(env.payload)
+                if ar.action == "unlock":
+                    await self._handle_unlock()
+                    return
+            self.emit_error("SESSION_LOCKED", "Session is locked. Authenticate to continue.")
+            return
+
         if env.type == "input.text":
             msg = InputTextPayload.model_validate(env.payload)
             await self.handle_input_text(msg.text)
@@ -437,6 +532,9 @@ class BridgeCoreRuntime:
         theme = updates.get("theme_mode")
         if theme in ("dark", "light", "system"):
             self.theme_mode = theme
+        display_name = updates.get("display_name")
+        if isinstance(display_name, str) and display_name.strip():
+            self.display_name = display_name.strip()
         onboarding = updates.get("onboarding")
         if isinstance(onboarding, dict) and self.store is not None:
             name = str(onboarding.get("name", "")).strip()
@@ -460,7 +558,62 @@ class BridgeCoreRuntime:
                     ctx=ctx,
                 )
 
+    async def _speak_unlock_greeting(self) -> None:
+        if self.speaker is None:
+            return
+        try:
+            res = self.speaker.say(self.display_name, on_start=lambda: self.emit_state("speaking"))
+            if inspect.isawaitable(res):
+                await res
+        except Exception:
+            logger.debug("Unlock greeting speech failed", exc_info=True)
+        finally:
+            self.emit_rest_state()
+
+    async def _handle_unlock(self) -> None:
+        if not self.locked:
+            self.server.send(Envelope.build("auth.state", AuthStatePayload(authenticated=True)))
+            self.emit_rest_state()
+            return
+        if self.session_auth is None:
+            reason = "Windows Hello verifier is unavailable"
+            self.server.send(Envelope.build("auth.state", AuthStatePayload(authenticated=False, reason=reason)))
+            self.emit_error("AUTH_UNAVAILABLE", "Windows Hello authentication is unavailable.")
+            self.emit_state("locked")
+            return
+        try:
+            raw_res = self.session_auth.verify("Unlock Rei")
+            res = await raw_res if inspect.isawaitable(raw_res) else raw_res
+        except Exception as e:
+            reason = str(e) or "Authentication failed"
+            self.server.send(Envelope.build("auth.state", AuthStatePayload(authenticated=False, reason=reason)))
+            self.emit_error("AUTH_FAILED", reason)
+            self.emit_state("locked")
+            return
+
+        ok = bool(getattr(res, "authenticated", getattr(res, "ok", getattr(res, "verified", bool(res)))))
+        reason = str(getattr(res, "reason", getattr(res, "message", "")) or "")
+        if not ok:
+            self.server.send(
+                Envelope.build(
+                    "auth.state",
+                    AuthStatePayload(authenticated=False, reason=reason or "Authentication failed"),
+                )
+            )
+            self.emit_error("AUTH_FAILED", reason or "Authentication failed.")
+            self.emit_state("locked")
+            return
+
+        self.locked = False
+        self.server.send(Envelope.build("auth.state", AuthStatePayload(authenticated=True)))
+        self._emit_initial_snapshots()
+        if self.speaker is not None:
+            self._spawn(self._speak_unlock_greeting())
+
     async def _handle_auth_request(self, req: AuthRequestPayload) -> None:
+        if req.action == "unlock":
+            await self._handle_unlock()
+            return
         if self.connectors is None or not req.connector_id:
             return
         if req.action == "connect":
@@ -528,20 +681,9 @@ class BridgeCoreRuntime:
                 result = await self.orchestrator.process_turn(text, ctx, token, allow_actions=allow_actions)
                 if token.is_cancelled:
                     return
-                for event in result.audit_events:
-                    self.server.send(
-                        Envelope.build(
-                            "activity",
-                            ActivityPayload(
-                                id=str(uuid.uuid4()),
-                                ts=time.time(),
-                                stage=str(event.get("stage", "unknown")),
-                                capability=event.get("capability"),
-                                status=event.get("status") or event.get("verdict"),
-                                details=dict(event),
-                            ),
-                        )
-                    )
+                if not self._audit_subscribed:
+                    for event in result.audit_events:
+                        self.emit_activity_record(event)
                 self.emit_reply(result.reply, turn_id=turn_id)
                 if self.speaker is not None:
                     await self.speaker.say(result.reply, on_start=lambda: self.emit_state("speaking"))
@@ -559,6 +701,13 @@ class BridgeCoreRuntime:
             self.emit_rest_state()
 
     async def shutdown(self) -> None:
+        unsub = getattr(self.audit, "unsubscribe", None)
+        if callable(unsub) and self._audit_listener is not None:
+            try:
+                unsub(self._audit_listener)
+            except Exception:
+                logger.debug("Failed to unsubscribe audit listener", exc_info=True)
+            self._audit_listener = None
         for task in list(self._background_tasks):
             if not task.done():
                 task.cancel()
@@ -569,6 +718,8 @@ class BridgeCoreRuntime:
 def build_headless_runtime(server: BridgeServer) -> BridgeCoreRuntime:
     """Assemble full headless Rei core dependencies without PySide6 or qasync."""
     from rei.audit.writer import AuditLogWriter
+    from rei.capabilities.builtin import files as files_cap
+    from rei.capabilities.builtin import memory as memory_cap
     from rei.capabilities.builtin import register_builtin
     from rei.capabilities.builtin.media import set_media_controller
     from rei.capabilities.builtin.memory import set_memory_store
@@ -607,11 +758,20 @@ def build_headless_runtime(server: BridgeServer) -> BridgeCoreRuntime:
     store = MemoryStore(str(app_data / "rei.db"))
     set_memory_store(store)
 
+    audit_writer = AuditLogWriter(app_data / "audit.jsonl")
+
     policy_path = Path("src/rei/policy/policy.toml")
     if not policy_path.exists():
         policy_path = Path(__file__).resolve().parents[1] / "policy" / "policy.toml"
     policy_config_model = load_policy_config(str(policy_path))
-    egress_gate = EgressGate(policy_config_model, PrivacyMode.LOCAL_ONLY)
+    if "audit" in inspect.signature(EgressGate.__init__).parameters:
+        egress_gate = EgressGate(policy_config_model, PrivacyMode.LOCAL_ONLY, audit=audit_writer)  # type: ignore[call-arg]
+    else:
+        egress_gate = EgressGate(policy_config_model, PrivacyMode.LOCAL_ONLY)
+
+    set_files_gate = getattr(files_cap, "set_egress_gate", None)
+    if callable(set_files_gate):
+        set_files_gate(egress_gate)
 
     player = MusicPlayer(opener=lambda url, headers: open_audio(egress_gate, url, headers))
     music = MusicHub()
@@ -686,7 +846,6 @@ def build_headless_runtime(server: BridgeServer) -> BridgeCoreRuntime:
     active_model = ModelRouter(cloud_model=cloud_model, local_model=local_model)
     policy_config = policy_config_model.model_dump()
     policy_engine = PolicyEngine(registry, policy_config, grant_key)
-    audit_writer = AuditLogWriter(app_data / "audit.jsonl")
     orchestrator = Orchestrator(
         model=active_model,
         registry=registry,
@@ -697,6 +856,35 @@ def build_headless_runtime(server: BridgeServer) -> BridgeCoreRuntime:
         executor=Executor(registry, GrantVerifier(registry, grant_key)),
         audit=audit_writer,
     )
+
+    try:
+        running_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        running_loop = None
+
+    set_mem_hook = getattr(memory_cap, "set_memory_change_hook", None)
+    if callable(set_mem_hook):
+        def _on_mem_change() -> None:
+            rt_ref = runtime_holder.get("rt")
+            if rt_ref is None:
+                return
+            if running_loop is not None and not running_loop.is_closed():
+                running_loop.call_soon_threadsafe(rt_ref.emit_memory_list)
+            else:
+                rt_ref.emit_memory_list()
+
+        set_mem_hook(_on_mem_change)
+
+    session_auth: Any = None
+    if os.getenv("REI_SKIP_SESSION_LOCK", "").lower() not in ("1", "true"):
+        try:
+            auth_mod = importlib.import_module("rei.system.auth")
+            hello_cls = getattr(auth_mod, "WindowsHelloAuth", None)
+            if hello_cls is not None:
+                session_auth = hello_cls()
+        except ImportError:
+            session_auth = None
+    start_locked = session_auth is not None or os.getenv("REI_REQUIRE_LOCK", "").lower() in ("1", "true")
 
     rt = BridgeCoreRuntime(
         server,
@@ -710,6 +898,9 @@ def build_headless_runtime(server: BridgeServer) -> BridgeCoreRuntime:
         confirm_ui=confirm_ui,
         policy_config=policy_config,
         tts_backend=tts_name,
+        session_auth=session_auth,
+        start_locked=start_locked,
+        audit=audit_writer,
     )
     runtime_holder["rt"] = rt
     return rt
