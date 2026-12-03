@@ -154,3 +154,35 @@ async def test_tts_ack_cache_plays_without_calling_sidecar(
     await tts.speak("Done.", CancelToken(), on_level=levels.append)
     assert len(fake_sd.played) == 1
     assert levels[-1] == 0.0
+
+
+@pytest.mark.asyncio
+async def test_tts_sidecar_concurrent_start_is_serialized(tmp_path: Path) -> None:
+    client = TtsSidecarClient(
+        models_dir=tmp_path,
+        lockfile_path=tmp_path / "models.lock",
+        mock=True,
+        startup_timeout_s=15.0,
+    )
+    start_calls = 0
+
+    async def _fake_start_locked() -> dict[str, Any]:
+        nonlocal start_calls
+        start_calls += 1
+        await asyncio.sleep(0.05)
+        client._started = True
+        client._auth_ok = True
+
+        class _DummyWriter:
+            def is_closing(self) -> bool:
+                return False
+
+        client._writer = _DummyWriter()  # type: ignore[assignment]
+        client._ready_info = {"speaker": "Serena"}
+        return client._ready_info
+
+    client._start_locked = _fake_start_locked  # type: ignore[method-assign]
+    r1, r2 = await asyncio.gather(client.start(), client.start())
+    assert start_calls == 1
+    assert r1 == {"speaker": "Serena"}
+    assert r2 == {"speaker": "Serena"}

@@ -16,6 +16,9 @@ from rei.bridge.runtime import BridgeCoreRuntime, build_headless_runtime
 from rei.bridge.websocket import BridgeServer
 
 
+_PORT_STDOUT = sys.stdout
+
+
 def _configure_stderr_logging() -> None:
     logging.basicConfig(
         level=logging.INFO,
@@ -27,8 +30,9 @@ def _configure_stderr_logging() -> None:
 
 def advertise_port(port: int) -> None:
     """Write the single readiness JSON line `{"port": N}` to stdout and flush."""
-    sys.stdout.write(json.dumps({"port": port}) + "\n")
-    sys.stdout.flush()
+    out = _PORT_STDOUT or sys.stdout
+    out.write(json.dumps({"port": port}) + "\n")
+    out.flush()
 
 
 async def run_core(
@@ -93,8 +97,11 @@ async def run_core(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    global _PORT_STDOUT
+    _PORT_STDOUT = sys.stdout
+    sys.stdout = sys.stderr
     _configure_stderr_logging()
-    for stream in (sys.stdout, sys.stderr):
+    for stream in (_PORT_STDOUT, sys.stderr):
         if stream is not None and hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
 
@@ -120,17 +127,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             sys.stderr.write("Invalid REI_PARENT_PID value.\n")
             return 2
 
-    return asyncio.run(
-        run_core(
-            token=token,
-            parent_pid=parent_pid,
-            session_id=args.session_id,
-            enforce_mutex=not args.no_mutex,
-            create_job_object=sys.platform == "win32",
-            minimal=args.minimal,
-            ready_timeout_s=args.exit_after,
+    try:
+        return asyncio.run(
+            run_core(
+                token=token,
+                parent_pid=parent_pid,
+                session_id=args.session_id,
+                enforce_mutex=not args.no_mutex,
+                create_job_object=sys.platform == "win32",
+                minimal=args.minimal,
+                ready_timeout_s=args.exit_after,
+            )
         )
-    )
+    finally:
+        sys.stdout = _PORT_STDOUT
 
 
 if __name__ == "__main__":

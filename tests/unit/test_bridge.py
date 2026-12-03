@@ -944,3 +944,70 @@ async def test_voice_speed_warmup_barge_in_and_tts_close_hooks() -> None:
         assert "tts_close" in events
     finally:
         await server.stop()
+
+
+@pytest.mark.asyncio
+async def test_runtime_voice_utterance_routing_and_voice_starter() -> None:
+    from types import SimpleNamespace
+    from rei.confirm.voice import VoiceConfirmer
+    from rei.policy.schemas import Origin
+
+    token = secrets.token_hex(32)
+    server = BridgeServer(token=token)
+    started = 0
+    routed: list[tuple[str, Origin]] = []
+
+    class _FakeVoiceLoop:
+        in_utterance = False
+        barge_in_enabled = False
+        stopped = False
+
+        def stop(self) -> None:
+            self.stopped = True
+
+    class _FakeOrchestrator:
+        async def process_turn(self, text: str, ctx: Any, _token: Any, *, allow_actions: bool = True) -> Any:
+            _ = allow_actions
+            routed.append((text, ctx.origin))
+            return SimpleNamespace(reply=f"Heard: {text}", audit_events=[])
+
+    async def _voice_starter() -> None:
+        nonlocal started
+        started += 1
+        await asyncio.sleep(0.05)
+
+    voice_loop = _FakeVoiceLoop()
+    confirmer = VoiceConfirmer()
+    runtime = BridgeCoreRuntime(
+        server,
+        orchestrator=_FakeOrchestrator(),  # type: ignore[arg-type]
+        confirmer=confirmer,
+        voice_loop=voice_loop,
+        voice_starter=_voice_starter,
+    )
+
+    port = await server.start()
+    try:
+        client = await _TestWSClient.connect(port)
+        await client.send_envelope("hello", {"token": token})
+        for _ in range(7):
+            await client.recv_envelope()
+        await asyncio.sleep(0.02)
+        assert started == 1
+
+        # Voice utterance routes through USER_VOICE
+        runtime.handle_voice_utterance("open notepad")
+        await asyncio.sleep(0.05)
+        assert routed == [("open notepad", Origin.USER_VOICE)]
+
+        # Confirmation pending captures spoken "yes" instead of starting a turn
+        fut = confirmer.expect(strict=False)
+        runtime.handle_voice_utterance("yes")
+        assert await fut is True
+        assert len(routed) == 1
+
+        await client.close()
+        await runtime.shutdown()
+        assert voice_loop.stopped is True
+    finally:
+        await server.stop()

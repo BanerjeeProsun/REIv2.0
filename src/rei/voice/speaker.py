@@ -1,9 +1,12 @@
 import asyncio
+import logging
 from typing import Callable
 
 from rei.core.cancellation import CancelToken
 from rei.voice.aec import EchoCanceller
 from rei.voice.tts import TextToSpeech
+
+logger = logging.getLogger(__name__)
 
 
 class Speaker:
@@ -81,7 +84,7 @@ class Speaker:
             except asyncio.CancelledError:
                 raise
             except Exception as e:
-                print(f"TTS output failed: {e}")
+                logger.exception("TTS output failed: %s", e)
             finally:
                 self._current = None
                 self.on_level(0.0)

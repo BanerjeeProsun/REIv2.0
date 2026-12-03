@@ -92,6 +92,7 @@ class TtsSidecarClient:
         self._pending: dict[str, asyncio.Queue[tuple[np.ndarray, int] | Exception | None]] = {}
         self._control_waiters: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._write_lock = asyncio.Lock()
+        self._start_lock = asyncio.Lock()
         self._started = False
 
     @property
@@ -105,6 +106,12 @@ class TtsSidecarClient:
     async def start(self) -> dict[str, Any]:
         if self.is_ready:
             return self.ready_info
+        async with self._start_lock:
+            if self.is_ready:
+                return self.ready_info
+            return await self._start_locked()
+
+    async def _start_locked(self) -> dict[str, Any]:
 
         if not self.mock:
             loader = ModelLoader(self.lockfile_path)
@@ -242,6 +249,7 @@ class TtsSidecarClient:
         cancel_token.raise_if_cancelled()
         if not self.is_ready:
             await self.start()
+        cancel_token.raise_if_cancelled()
 
         req_id = uuid.uuid4().hex
         queue: asyncio.Queue[tuple[np.ndarray, int] | Exception | None] = asyncio.Queue()

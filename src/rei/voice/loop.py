@@ -165,6 +165,11 @@ class VoiceLoop:
         self._during_playback = False
         self.vad.reset()
 
+    async def flush_utterance(self) -> None:
+        """Immediately transcribe any buffered speech (used when push-to-talk stops)."""
+        if self._speech_buffer:
+            await self._handle_utterance()
+
     async def _handle_utterance(self) -> None:
         if not self._speech_buffer:
             return
