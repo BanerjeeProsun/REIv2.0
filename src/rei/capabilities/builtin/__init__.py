@@ -22,6 +22,7 @@ from rei.capabilities.builtin.memory import (
     memory_remember_handler,
     memory_remember_spec,
 )
+from rei.capabilities.builtin.windows_caps import register_windows_capabilities
 
 
 def register_builtin(registry: CapabilityRegistry) -> None:
@@ -36,6 +37,7 @@ def register_builtin(registry: CapabilityRegistry) -> None:
     registry.register(files_download_spec, files_download_handler)
     registry.register(memory_remember_spec, memory_remember_handler)
     registry.register(memory_delete_spec, memory_delete_handler)
+    register_windows_capabilities(registry)
 
 
 __all__ = ["register_builtin"]

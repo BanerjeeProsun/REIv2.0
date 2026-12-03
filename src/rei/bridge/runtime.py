@@ -780,6 +780,7 @@ class BridgeCoreRuntime:
 def build_headless_runtime(server: BridgeServer) -> BridgeCoreRuntime:
     """Assemble full headless Rei core dependencies without PySide6 or qasync."""
     from rei.audit.writer import AuditLogWriter
+    from rei.capabilities.builtin import apps as apps_cap
     from rei.capabilities.builtin import files as files_cap
     from rei.capabilities.builtin import memory as memory_cap
     from rei.capabilities.builtin import register_builtin
@@ -834,6 +835,16 @@ def build_headless_runtime(server: BridgeServer) -> BridgeCoreRuntime:
     set_files_gate = getattr(files_cap, "set_egress_gate", None)
     if callable(set_files_gate):
         set_files_gate(egress_gate)
+
+    set_app_resolver = getattr(apps_cap, "set_app_resolver", None)
+    if callable(set_app_resolver):
+        try:
+            app_index_mod = importlib.import_module("rei.system.app_index")
+            index_cls = getattr(app_index_mod, "StartMenuIndex", None)
+            if index_cls is not None:
+                set_app_resolver(index_cls().resolve_target)
+        except Exception:
+            logger.debug("StartMenuIndex resolver skipped", exc_info=True)
 
     player = MusicPlayer(opener=lambda url, headers: open_audio(egress_gate, url, headers))
     music = MusicHub()
