@@ -211,6 +211,11 @@ class BridgeCoreRuntime:
         start_locked: bool | None = None,
         display_name: str = "Prosun",
         audit: Any = None,
+        barge_in_enabled: bool = False,
+        tts: Any = None,
+        local_model: Any = None,
+        prompt_builder: Any = None,
+        voice_loop: Any = None,
     ) -> None:
         self.server = server
         self.orchestrator = orchestrator
@@ -231,6 +236,11 @@ class BridgeCoreRuntime:
         self.locked = bool(start_locked) if start_locked is not None else (session_auth is not None)
         self.display_name = (display_name or "Prosun").strip() or "Prosun"
         self.audit = audit
+        self.barge_in_enabled = bool(barge_in_enabled)
+        self._tts = tts if tts is not None else getattr(speaker, "tts", None)
+        self._local_model = local_model
+        self._prompt_builder = prompt_builder
+        self.voice_loop = voice_loop
         self._audit_subscribed = False
         self._audit_listener: Callable[[dict[str, Any]], None] | None = None
 
@@ -254,6 +264,14 @@ class BridgeCoreRuntime:
         self.server.on_connect = self._on_client_connect
         self.server.on_message = self._on_client_message
         self._subscribe_audit()
+        self._sync_barge_in()
+
+    def _sync_barge_in(self) -> None:
+        set_barge_in = getattr(self.speaker, "set_barge_in_enabled", None)
+        if callable(set_barge_in):
+            set_barge_in(self.barge_in_enabled)
+        if self.voice_loop is not None and hasattr(self.voice_loop, "barge_in_enabled"):
+            self.voice_loop.barge_in_enabled = self.barge_in_enabled
 
     def _subscribe_audit(self) -> None:
         subscribe = getattr(self.audit, "subscribe", None)
@@ -384,6 +402,11 @@ class BridgeCoreRuntime:
                 )
         self.server.send(Envelope.build("connectors.list", ConnectorsListPayload(items=items)))
 
+    def _current_tts_backend(self) -> str:
+        tts = self._tts if self._tts is not None else getattr(self.speaker, "tts", None)
+        active = getattr(tts, "active_backend", None)
+        return str(active) if active else self.tts_backend
+
     def emit_settings_snapshot(self) -> None:
         mode = self._privacy_mode()
         mode_val, _ = _PRIVACY_LABELS[mode]
@@ -405,9 +428,10 @@ class BridgeCoreRuntime:
                     needs_setup=needs_setup,
                     mic_active=self.mic_active,
                     stt_backend=self.stt_backend,
-                    tts_backend=self.tts_backend,
+                    tts_backend=self._current_tts_backend(),
                     llm_backend=self.llm_backend,
                     theme_mode=self.theme_mode,
+                    barge_in_enabled=self.barge_in_enabled,
                 ),
             )
         )
@@ -535,6 +559,10 @@ class BridgeCoreRuntime:
         display_name = updates.get("display_name")
         if isinstance(display_name, str) and display_name.strip():
             self.display_name = display_name.strip()
+        barge_in = updates.get("barge_in_enabled")
+        if isinstance(barge_in, bool):
+            self.barge_in_enabled = barge_in
+            self._sync_barge_in()
         onboarding = updates.get("onboarding")
         if isinstance(onboarding, dict) and self.store is not None:
             name = str(onboarding.get("name", "")).strip()
@@ -700,6 +728,31 @@ class BridgeCoreRuntime:
             self._active_turns -= 1
             self.emit_rest_state()
 
+    async def warmup(self) -> None:
+        """Warm local planner KV prefix cache and TTS sidecar/ack cache at launch."""
+        if self._local_model is not None and callable(getattr(self._local_model, "warmup", None)):
+            try:
+                specs = self.registry.get_all_specs() if self.registry is not None else []
+                pb = self._prompt_builder
+                prefix_fn = getattr(pb, "build_system_prefix", None)
+                schema_fn = getattr(pb, "planner_schema", None)
+                sys_prefix = prefix_fn(specs) if callable(prefix_fn) else ""
+                schema = schema_fn(specs) if callable(schema_fn) else None
+                res = self._local_model.warmup(system=sys_prefix, schema=schema)
+                if inspect.isawaitable(res):
+                    await res
+            except Exception:
+                logger.debug("Local planner warmup skipped/failed", exc_info=True)
+
+        tts = self._tts if self._tts is not None else getattr(self.speaker, "tts", None)
+        if tts is not None and callable(getattr(tts, "warmup", None)):
+            try:
+                res = tts.warmup()
+                if inspect.isawaitable(res):
+                    await res
+            except Exception:
+                logger.debug("TTS warmup skipped/failed", exc_info=True)
+
     async def shutdown(self) -> None:
         unsub = getattr(self.audit, "unsubscribe", None)
         if callable(unsub) and self._audit_listener is not None:
@@ -713,6 +766,15 @@ class BridgeCoreRuntime:
                 task.cancel()
         if self._background_tasks:
             await asyncio.gather(*self._background_tasks, return_exceptions=True)
+        tts = self._tts if self._tts is not None else getattr(self.speaker, "tts", None)
+        close_fn = getattr(tts, "close", None)
+        if callable(close_fn):
+            try:
+                res = close_fn()
+                if inspect.isawaitable(res):
+                    await res
+            except Exception:
+                logger.debug("TTS close failed during shutdown", exc_info=True)
 
 
 def build_headless_runtime(server: BridgeServer) -> BridgeCoreRuntime:
@@ -788,14 +850,39 @@ def build_headless_runtime(server: BridgeServer) -> BridgeCoreRuntime:
     egress_gate.connector_hosts = connectors.hosts
     connectors.load()
 
+    sidecar: Any = None
+    ack_cache: Any = None
+    try:
+        sidecar_mod = importlib.import_module("rei.tts_sidecar")
+        sidecar_cls = getattr(sidecar_mod, "TtsSidecarClient", None)
+        if sidecar_cls is not None:
+            sidecar = sidecar_cls(models_dir=Path("models"), lockfile_path=Path("models.lock"))
+    except Exception:
+        sidecar = None
+    try:
+        ack_mod = importlib.import_module("rei.voice.ack_cache")
+        ack_cls = getattr(ack_mod, "AckCache", None)
+        if ack_cls is not None:
+            ack_cache = ack_cls()
+    except Exception:
+        ack_cache = None
+
+    tts_params = inspect.signature(TextToSpeech.__init__).parameters
+    tts_kwargs: dict[str, Any] = {}
+    if "sidecar" in tts_params:
+        tts_kwargs["sidecar"] = sidecar
+    if "ack_cache" in tts_params:
+        tts_kwargs["ack_cache"] = ack_cache
+
     model_loader = ModelLoader("models.lock")
     try:
         tts_model = model_loader.verify_and_get_path(Path("models"), "kokoro-v0_19.onnx")
-        tts = TextToSpeech(tts_model)
-        tts_name = "kokoro-onnx"
+        tts = TextToSpeech(tts_model, **tts_kwargs)
+        default_tts_name = "kokoro-onnx"
     except Exception:
-        tts = TextToSpeech(None)
-        tts_name = "pyttsx3"
+        tts = TextToSpeech(None, **tts_kwargs)
+        default_tts_name = "pyttsx3"
+    tts_name = str(getattr(tts, "active_backend", None) or default_tts_name)
 
     aec = EchoCanceller()
     confirmer = VoiceConfirmer()
@@ -846,12 +933,13 @@ def build_headless_runtime(server: BridgeServer) -> BridgeCoreRuntime:
     active_model = ModelRouter(cloud_model=cloud_model, local_model=local_model)
     policy_config = policy_config_model.model_dump()
     policy_engine = PolicyEngine(registry, policy_config, grant_key)
+    prompt_builder = PromptBuilder(store=store)
     orchestrator = Orchestrator(
         model=active_model,
         registry=registry,
         policy_engine=policy_engine,
         parser=IntentParser(),
-        prompt_builder=PromptBuilder(store=store),
+        prompt_builder=prompt_builder,
         confirmation_broker=ConfirmationBroker(confirm_ui),
         executor=Executor(registry, GrantVerifier(registry, grant_key)),
         audit=audit_writer,
@@ -901,6 +989,10 @@ def build_headless_runtime(server: BridgeServer) -> BridgeCoreRuntime:
         session_auth=session_auth,
         start_locked=start_locked,
         audit=audit_writer,
+        barge_in_enabled=False,
+        tts=tts,
+        local_model=local_model,
+        prompt_builder=prompt_builder,
     )
     runtime_holder["rt"] = rt
     return rt

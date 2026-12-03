@@ -864,3 +864,83 @@ async def test_audit_subscribe_and_replay_activity() -> None:
         assert audit.subs == []
     finally:
         await server.stop()
+
+
+@pytest.mark.asyncio
+async def test_voice_speed_warmup_barge_in_and_tts_close_hooks() -> None:
+    token = secrets.token_hex(32)
+    server = BridgeServer(token=token)
+    events: list[str] = []
+
+    class _FakeTTS:
+        active_backend = "qwen3-tts"
+
+        async def warmup(self) -> None:
+            events.append("tts_warmup")
+
+        async def close(self) -> None:
+            events.append("tts_close")
+
+    class _FakeSpeaker:
+        def __init__(self, tts: Any) -> None:
+            self.tts = tts
+            self.barge_in_enabled = False
+
+        def set_barge_in_enabled(self, enabled: bool) -> None:
+            self.barge_in_enabled = enabled
+            events.append(f"barge_in:{enabled}")
+
+        def stop(self) -> None:
+            pass
+
+    class _FakeLocalModel:
+        def warmup(self, system: str = "", schema: Any = None) -> None:
+            events.append(f"llm_warmup:{system}:{bool(schema)}")
+
+    class _FakePromptBuilder:
+        def build_system_prefix(self, _specs: Any) -> str:
+            return "sys-prefix"
+
+        def planner_schema(self, _specs: Any) -> dict[str, Any]:
+            return {"type": "object"}
+
+    tts = _FakeTTS()
+    speaker = _FakeSpeaker(tts)
+    runtime = BridgeCoreRuntime(
+        server,
+        speaker=speaker,
+        tts=tts,
+        local_model=_FakeLocalModel(),
+        prompt_builder=_FakePromptBuilder(),
+    )
+    assert runtime.barge_in_enabled is False
+    assert speaker.barge_in_enabled is False
+
+    await runtime.warmup()
+    assert "llm_warmup:sys-prefix:True" in events
+    assert "tts_warmup" in events
+
+    port = await server.start()
+    try:
+        client = await _TestWSClient.connect(port)
+        await client.send_envelope("hello", {"token": token})
+        snaps: list[Envelope] = []
+        for _ in range(7):
+            snaps.append(await client.recv_envelope())
+        init_snap = next(e for e in snaps if e.type == "settings.snapshot")
+        assert init_snap.payload["tts_backend"] == "qwen3-tts"
+        assert init_snap.payload["barge_in_enabled"] is False
+
+        tts.active_backend = "kokoro-onnx"
+        await client.send_envelope("settings.set", {"settings": {"barge_in_enabled": True}})
+        updated_snap = await client.recv_envelope()
+        assert updated_snap.type == "settings.snapshot"
+        assert updated_snap.payload["barge_in_enabled"] is True
+        assert updated_snap.payload["tts_backend"] == "kokoro-onnx"
+        assert speaker.barge_in_enabled is True
+
+        await client.close()
+        await runtime.shutdown()
+        assert "tts_close" in events
+    finally:
+        await server.stop()

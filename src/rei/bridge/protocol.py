@@ -191,6 +191,7 @@ class SettingsSnapshotPayload(BaseModel):
     tts_backend: str
     llm_backend: str
     theme_mode: ThemeModeValue = "dark"
+    barge_in_enabled: bool = False
     now_playing: dict[str, Any] | None = None
 
 

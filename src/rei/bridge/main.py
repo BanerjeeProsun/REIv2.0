@@ -73,6 +73,8 @@ async def run_core(
         port = await server.start()
         watchdog.start()
         advertise_port(port)
+        if not minimal:
+            asyncio.create_task(runtime.warmup())
 
         if ready_timeout_s is not None:
             try:
