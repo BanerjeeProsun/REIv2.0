@@ -28,7 +28,7 @@ Rei utilizes a ModelRouter to ensure maximum resilience and speed.
 The voice pipeline is fully local and runs concurrently to maintain low latency.
 * Speech-to-Text: Powered by faster-whisper on the GPU. The engine uses a dynamic CUDA injector that automatically discovers NVIDIA cuBLAS libraries in the Python environment, preventing system PATH pollution. Strict hallucination filtering removes ghost transcriptions caused by static.
 * Voice Activity Detection: WebRTC VAD is deployed with maximum aggressiveness (level 3) to prevent background noise from triggering continuous transcription loops.
-* Text-to-Speech: Uses kokoro-onnx for ultra-low latency, highly natural speech synthesis.
+* Text-to-Speech: Uses Qwen3-TTS (isolated CUDA sidecar) with Kokoro ONNX (`kokoro-onnx`) and Windows SAPI5 (`pyttsx3`) fallbacks for low-latency speech synthesis.
 
 ### 4. Zero-Password Secure Memory
 Rei possesses long-term memory via a persistent SQLite database. To ensure total privacy, the database is encrypted at rest using the Windows Data Protection API (DPAPI).
@@ -36,36 +36,23 @@ Rei possesses long-term memory via a persistent SQLite database. To ensure total
 * External processes or unauthorized users cannot decrypt the memory store, even if they steal the physical database file.
 * This allows Rei to safely store sensitive OAuth tokens and personal preferences without requiring a master password.
 
-### 5. Hardware-Accelerated QML Frontend
-The UI has been entirely decoupled from legacy QWidgets. It is built using PySide6 and QML (Qt Quick).
-* Fluid Vector Rendering: The interface mathematically scales and animates at 60fps using the GPU, perfectly translating the minimalist vector aesthetics of modern design systems.
-* Concurrent Windows: A large dark-mode control center manages capabilities and memory, while a floating, borderless Voice Orb pulses to audio waveforms on the desktop.
-
-## Roadmap and Future Integrations
-
-As the core architecture is now complete, development will focus on deep headless integrations.
-
-### 1. Headless Background Integrations
-Rei will interact with third-party cloud services headlessly, completely bypassing the web browser:
-* Media Integrations: Implementing ytmusicapi (YouTube Music) and spotipy (Spotify) to allow Rei to securely authenticate and stream music directly through the OS audio mixer.
-* Communication: Utilizing the google-api-python-client with OAuth2 tokens (safely stored in the DPAPI vault) to read, summarize, and draft Gmail messages silently.
-
-### 2. Deep OS Integration and UX
-* System Tray and Global Hotkeys: Moving the UI to a lightweight background process. The floating Orb will trigger instantly over any active application via a global hook.
-* Vector Iconography: Integrating a full SVG library (such as Lucide or Phosphor) into the QML interface to replace placeholder typography.
-
-### 3. Advanced Hardening
-* Sandboxed Capability Host: Segregating the executor logic into a dedicated, low-privilege subprocess to guarantee that rogue capabilities cannot compromise the core orchestrator pipeline.
-* Egress Broker Firewall: Enforcing stringent network rules so that only designated, sanitized HTTP clients can connect to the internet, strictly prohibiting unauthorized model callbacks.
+### 5. Decoupled Flutter Frontend & Headless Core (`rei-core`)
+The desktop UI is built with Flutter (`flutter_ui/`) and communicates with the headless Python core (`rei-core`, entrypoint `rei.bridge.main:main`) over an authenticated loopback WebSocket (`127.0.0.1`, documented in `docs/bridge.md`).
+* Dual-Theme Design System: Supports dark (*Midnight Hardware Gallery*) and light (*Paper / Ash*) themes defined in `design/tokens.json` with a custom GLSL shader Voice Orb (`flutter_ui/shaders/rei_orb.frag`).
+* Windows Shell Integration: System tray, global hotkey (`Alt+Space` / `Ctrl+Shift+R`), toast notifications, single-instance guard, and Windows Hello session lock.
 
 ## Getting Started
 
-Note: Development requires Windows 11, the uv package manager, and an NVIDIA GPU.
+Note: Development requires Windows 11, the `uv` package manager, Flutter (`>=3.x`), and an NVIDIA GPU (CPU fallback supported).
 
 ```bash
 # Clone the repository
 git clone https://github.com/BanerjeeProsun/REIv2.0.git
 
-# Run Rei
-uv run python -m rei.main
+# Run the headless core (requires REI_BRIDGE_TOKEN)
+uv run rei-core
+
+# Or build and run the Flutter desktop UI (spawns rei-core automatically)
+cd flutter_ui
+flutter run -d windows
 ```

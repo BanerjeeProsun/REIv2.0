@@ -5,7 +5,6 @@ description = "Rei v2.0 Architecture Bible Implementation"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "aiosqlite>=0.22.1",
     "faster-whisper>=1.2.1",
     "keyring>=25.7.0",
     "kokoro-onnx>=0.6.1",
@@ -14,15 +13,12 @@ dependencies = [
     "nvidia-cublas-cu12",
     "nvidia-cudnn-cu12",
     "onnxruntime>=1.30.0",
-    "pyautogui>=0.9.54",
     "pycaw>=20260927",
     "pydantic>=2.0.0",
     "pydantic-settings>=2.0.0",
-    "pyside6>=6.11.2",
     "python-dotenv>=1.2.3",
     "pyttsx3>=2.99",
     "pywin32>=312",
-    "qasync>=0.28.0",
     "setuptools<70",
     "sounddevice>=0.5.6",
     "webrtcvad>=2.0.10",
