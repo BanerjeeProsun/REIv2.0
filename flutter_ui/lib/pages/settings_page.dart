@@ -31,8 +31,7 @@ class SettingsPage extends StatelessWidget {
         const ReiSectionLabel(text: 'Appearance'),
         ReiSettingRow(
           title: 'Theme',
-          description:
-              'Midnight hardware gallery (dark), Paper editorial (light), or follow Windows.',
+          description: 'Midnight hardware gallery (dark), Paper editorial (light), or follow Windows.',
           iconAsset: 'assets/icons/settings.svg',
           trailing: ReiSegmentedControl(
             options: ReiThemePreference.values.map((e) => e.label).toList(),
@@ -81,13 +80,7 @@ class SettingsPage extends StatelessWidget {
                 : palette.primary,
           ),
         ),
-        ReiSettingRow(
-          title: 'Voice output',
-          description:
-              '${store.ttsBackend}, synthesised locally. Press Esc or tap the orb to stop it mid-sentence.',
-          iconAsset: 'assets/icons/chat.svg',
-          trailing: const ReiTag(text: 'On-device'),
-        ),
+        if (store.voiceOptions.isNotEmpty) ...[VoicePicker(store: store)],
         ReiSettingRow(
           title: 'Push-to-talk hotkey',
           description: 'Hold or press globally on Windows to talk to Rei.',
@@ -123,4 +116,51 @@ class SettingsPage extends StatelessWidget {
       ],
     );
   }
+}
+
+class VoicePicker extends StatelessWidget {
+  const VoicePicker({super.key, required this.store});
+  final ReiStore store;
+
+  @override
+  Widget build(BuildContext context) => Column(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      ListTile(
+        title: const Text('Voice'),
+        subtitle: DropdownButton<String>(
+          isExpanded: true,
+          value: store.voiceOptions.contains(store.voiceChoice)
+              ? store.voiceChoice
+              : null,
+          items: [
+            for (final voice in store.voiceOptions)
+              DropdownMenuItem(value: voice, child: Text(voice)),
+          ],
+          onChanged: (voice) {
+            if (voice != null) {
+              store.bridge.setSettings({'voice_choice': voice});
+            }
+          },
+        ),
+      ),
+      Wrap(
+        children: [
+          TextButton(
+            onPressed: store.voiceReady
+                ? () => store.bridge.setSettings({'voice_preview': true})
+                : null,
+            child: const Text('Preview voice'),
+          ),
+          if (store.voiceError.isNotEmpty)
+            TextButton(
+              onPressed: () =>
+                  store.bridge.setSettings({'voice_choice': store.voiceChoice}),
+              child: const Text('Retry voice'),
+            ),
+        ],
+      ),
+      if (store.voiceError.isNotEmpty) SelectableText(store.voiceError),
+    ],
+  );
 }

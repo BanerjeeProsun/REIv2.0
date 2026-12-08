@@ -27,12 +27,14 @@ class ChatMessage {
   const ChatMessage({
     required this.id,
     required this.text,
+    this.presentation,
     required this.isUser,
     required this.timestamp,
   });
 
   final String id;
   final String text;
+  final Map<String, dynamic>? presentation;
   final bool isUser;
   final DateTime timestamp;
 }
@@ -49,6 +51,13 @@ class ReiStore extends ChangeNotifier {
     _msgSub = bridge.messages.listen(_handleServerMessage);
     _connSub = bridge.connectionState.listen((connected) {
       _bridgeConnected = connected;
+      if (connected && _lastError?.code == 'CORE_UNAVAILABLE') _lastError = null;
+      if (!connected) {
+        startupStatus = 'Reconnecting to Rei…';
+        startupReady = false;
+        typingReady = false;
+        _micActive = false;
+      }
       notifyListeners();
     });
     _bridgeConnected = bridge.isConnected;
@@ -67,6 +76,8 @@ class ReiStore extends ChangeNotifier {
 
   // Navigation & overlay state
   ReiPage _currentPage = ReiPage.chat;
+  bool menuOpen = false;
+  bool historyOpen = false;
   bool _bridgeConnected = false;
   bool _commandPaletteOpen = false;
   String? _draftInput;
@@ -74,6 +85,12 @@ class ReiStore extends ChangeNotifier {
   // Core runtime state
   ReiCoreState _coreState = ReiCoreState.idle;
   String _statusText = ReiCoreState.idle.defaultStatus;
+  String startupStatus = 'Warming up systems…';
+  bool startupReady = false;
+  bool typingReady = false;
+  bool micMuted = false;
+  bool micFailed = false;
+  final levels = ValueNotifier<(double, double)>((0.0, 0.0));
   double _micRms = 0.0;
   double _ttsRms = 0.0;
   String _partialTranscript = '';
@@ -92,7 +109,10 @@ class ReiStore extends ChangeNotifier {
   bool _needsSetup = false;
   bool _micActive = false;
   String _sttBackend = 'faster-whisper (base)';
-  String _ttsBackend = 'kokoro-onnx';
+  String _ttsBackend = 'Preparing voice';
+  bool voiceReady = false;
+  List<String> voiceOptions = const [];
+  String voiceChoice = '', voiceError = '';
   String _llmBackend = 'llama.cpp + NIM';
   NowPlayingInfo _nowPlaying = const NowPlayingInfo(title: '');
   bool _sessionAuthenticated = true;
@@ -123,6 +143,7 @@ class ReiStore extends ChangeNotifier {
   bool get pttPressed => _pttPressed;
   bool get isLocked => _coreState == ReiCoreState.locked;
 
+  ChatMessage? get latestMessage => _messages.lastOrNull;
   List<ChatMessage> get messages => List.unmodifiable(_messages);
   List<ActivityEntry> get activities => List.unmodifiable(_activities);
   List<MemoryItem> get memories => _memories;
@@ -172,10 +193,20 @@ class ReiStore extends ChangeNotifier {
   }
 
   void setPage(ReiPage page) {
-    if (_currentPage == page) return;
+    menuOpen = page != ReiPage.chat;
+    historyOpen = false;
     _currentPage = page;
     notifyListeners();
   }
+
+  void openMenu({bool history = false}) {
+    _currentPage = ReiPage.chat;
+    menuOpen = true;
+    historyOpen = history;
+    notifyListeners();
+  }
+
+  void setMicMuted(bool muted) => bridge.setSettings({'mic_muted': muted});
 
   void openCommandPalette() {
     if (_commandPaletteOpen) return;
@@ -194,6 +225,8 @@ class ReiStore extends ChangeNotifier {
   }
 
   void populateChatDraft(String text) {
+    menuOpen = false;
+    historyOpen = false;
     _draftInput = text;
     _currentPage = ReiPage.chat;
     _commandPaletteOpen = false;
@@ -398,7 +431,7 @@ class ReiStore extends ChangeNotifier {
       case BridgeLevelMessage(:final data):
         _micRms = data.micRms;
         _ttsRms = data.ttsRms;
-        notifyListeners();
+        levels.value = (_micRms, _ttsRms);
 
       case BridgeTranscriptMessage(:final data):
         if (data.kind == TranscriptKind.partial) {
@@ -420,8 +453,16 @@ class ReiStore extends ChangeNotifier {
 
       case BridgeReplyMessage(:final data):
         if (data.text.trim().isNotEmpty) {
+          final previous = data.turnId == null ? -1 : _messages.lastIndexWhere((m) => m.id == data.turnId);
+          if (previous != -1) {
+            final entry = _messages[previous];
+            _messages[previous] = ChatMessage(id: entry.id, text: data.text, isUser: false, timestamp: entry.timestamp, presentation: data.presentation);
+            notifyListeners();
+            return;
+          }
           _messages.add(
             ChatMessage(
+              presentation: data.presentation,
               id: data.turnId ?? 'r-${DateTime.now().microsecondsSinceEpoch}',
               text: data.text,
               isUser: false,
@@ -470,8 +511,17 @@ class ReiStore extends ChangeNotifier {
         }
         _needsSetup = data.needsSetup;
         _micActive = data.micActive;
+        startupStatus = data.startupStatus;
+        startupReady = data.startupReady;
+        typingReady = data.typingReady;
+        micMuted = data.micMuted;
+        micFailed = data.micFailed;
         _sttBackend = data.sttBackend;
         _ttsBackend = data.ttsBackend;
+        voiceReady = data.voiceReady;
+        voiceChoice = data.voiceChoice;
+        voiceError = data.voiceError;
+        voiceOptions = data.voiceOptions;
         _llmBackend = data.llmBackend;
         if (data.nowPlaying != null) {
           _nowPlaying = data.nowPlaying!;
@@ -501,6 +551,7 @@ class ReiStore extends ChangeNotifier {
 
   @override
   void dispose() {
+    levels.dispose();
     _msgSub?.cancel();
     _connSub?.cancel();
     super.dispose();

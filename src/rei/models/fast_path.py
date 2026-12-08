@@ -156,7 +156,8 @@ _REMEMBER_RE = re.compile(
 
 # 8. Optional Windows-integration fast paths (emitted only when registered)
 _SCREENSHOT_RE = re.compile(r"^(?:take\s+(?:a\s+)?)?screenshot|capture\s+(?:the\s+)?screen$", re.IGNORECASE)
-_BATTERY_RE = re.compile(r"^(?:check|what(?:'s| is)\s+(?:my|the))\s+battery(?:\s+level)?$", re.IGNORECASE)
+_BATTERY_RE = re.compile(
+    r"^(?:check(?: (?:my|the))?|what(?:['’]s| is) (?:my|the)) battery(?: (?:level|status))?$", re.IGNORECASE)
 _TIME_RE = re.compile(r"^what\s+time\s+is\s+it|tell\s+me\s+the\s+time$", re.IGNORECASE)
 _DARK_MODE_RE = re.compile(
     r"^(?:(turn\s+on|enable|switch\s+to)\s+dark\s+mode|(turn\s+off|disable)\s+dark\s+mode|(turn\s+on|enable|switch\s+to)\s+light\s+mode)$",
@@ -234,6 +235,11 @@ def match_fast_path(utterance: str, registry: CapabilityRegistry) -> FastPathMat
     raw = utterance.strip()
     if not raw:
         return None
+
+    # The results drawer quotes the exact path, including spaces and conjunctions.
+    open_file = re.fullmatch(r'open file "([^"\r\n]+)"', raw, re.I)
+    if open_file and _get_spec(registry, "files.open"):
+        return FastPathMatch("files.open", {"path": open_file[1]}, "selected file")
 
     # Dictation ("type <text>") and memory ("remember <k> is <v>") allow internal punctuation/conjunctions
     m_type = _TYPE_RE.match(raw)

@@ -17,7 +17,6 @@ import numpy as np
 
 from rei.app.supervisor import Supervisor
 from rei.core.cancellation import CancelToken
-from rei.models.loader import ModelLoader
 from rei.tts_sidecar.protocol import (
     DEFAULT_LANGUAGE,
     DEFAULT_SAMPLE_RATE,
@@ -109,17 +108,16 @@ class TtsSidecarClient:
         async with self._start_lock:
             if self.is_ready:
                 return self.ready_info
+            if self._server is not None:
+                await self.shutdown()
             return await self._start_locked()
 
     async def _start_locked(self) -> dict[str, Any]:
 
-        if not self.mock:
-            loader = ModelLoader(self.lockfile_path)
-            loader.verify_directory(self.models_dir, "Qwen3-TTS-12Hz-0.6B-CustomVoice")
-            loader.verify_directory(self.models_dir, "Qwen3-TTS-Tokenizer-12Hz")
-
+        # The worker verifies both signed-off model directories immediately before loading.
         self._ready_event.clear()
         self._auth_ok = False
+        self._ready_info = {}
 
         fd, raw_path = tempfile.mkstemp(prefix="rei_tts_", suffix=".tok")
         os.close(fd)
@@ -157,12 +155,21 @@ class TtsSidecarClient:
         self._supervisor.children["tts-sidecar"].start()
 
         try:
-            await asyncio.wait_for(self._ready_event.wait(), timeout=self.startup_timeout_s)
+            async with asyncio.timeout(self.startup_timeout_s):
+                child = self._supervisor.children["tts-sidecar"].process
+                while not self._ready_event.is_set():
+                    if child is None or child.poll() is not None:
+                        code = child.returncode if child else None
+                        raise TtsSidecarError(f"Qwen worker exited before it was ready ({code})")
+                    try:
+                        await asyncio.wait_for(self._ready_event.wait(), .25)
+                    except TimeoutError:
+                        continue
         except Exception as exc:
             await self.shutdown()
             raise TtsSidecarError(f"Qwen3-TTS sidecar failed to start: {exc}") from exc
 
-        if not self._auth_ok:
+        if not self._auth_ok or not self._ready_info:
             await self.shutdown()
             raise TtsSidecarError("Qwen3-TTS sidecar failed authentication")
 
@@ -220,9 +227,10 @@ class TtsSidecarClient:
             for q in list(self._pending.values()):
                 q.put_nowait(TtsSidecarError(f"Sidecar stream error: {exc}"))
         finally:
+            self._started = False
             self._ready_event.set()
             for q in list(self._pending.values()):
-                q.put_nowait(None)
+                q.put_nowait(TtsSidecarError("Qwen voice worker disconnected"))
 
     async def _send(self, message: dict[str, Any]) -> None:
         if self._writer is None or self._writer.is_closing():
@@ -268,32 +276,29 @@ class TtsSidecarClient:
                 }
             )
             while True:
-                if cancel_token.is_cancelled:
-                    await self._cancel_req(req_id)
-                    cancel_token.raise_if_cancelled()
+                cancel_token.raise_if_cancelled()
                 get_task = asyncio.create_task(queue.get())
                 cancel_task = asyncio.create_task(cancel_token.wait())
-                done, pending = await asyncio.wait(
-                    {get_task, cancel_task},
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                for p in pending:
-                    p.cancel()
-                if pending:
-                    await asyncio.gather(*pending, return_exceptions=True)
+                try:
+                    await asyncio.wait({get_task, cancel_task}, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    for task in (get_task, cancel_task):
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(get_task, cancel_task, return_exceptions=True)
 
-                if cancel_token.is_cancelled:
-                    await self._cancel_req(req_id)
-                    cancel_token.raise_if_cancelled()
+                cancel_token.raise_if_cancelled()
 
                 item = get_task.result()
                 if item is None:
+                    self._pending.pop(req_id, None)
                     break
                 if isinstance(item, Exception):
                     raise item
                 yield item
         finally:
-            self._pending.pop(req_id, None)
+            if self._pending.pop(req_id, None) is not None:
+                await self._cancel_req(req_id)
 
     async def _cancel_req(self, req_id: str) -> None:
         with contextlib.suppress(Exception):

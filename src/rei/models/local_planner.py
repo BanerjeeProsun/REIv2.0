@@ -4,7 +4,7 @@ import os
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Iterator, cast
 
 from rei.core.cancellation import CancelToken
 from rei.models.adapter import ModelAdapter
@@ -106,6 +106,52 @@ class LocalPlanner(ModelAdapter):
             )
         self._warmed = True
         return (time.perf_counter() - t0) * 1000.0
+
+    async def converse(
+        self, text: str, history: list[dict[str, str]], token: CancelToken,
+        on_text: Callable[[str], None],
+    ) -> str:
+        """Stream a tool-free answer using the same serialized inference context."""
+        loop = asyncio.get_running_loop()
+        messages = [
+            {"role": "system", "content": (
+                "You are Rei, a local voice assistant. Answer directly in one or two natural sentences. "
+                "You have no tools in this conversation."
+            )},
+            *history,
+            {"role": "user", "content": text},
+        ]
+        stopped = threading.Event()
+
+        def decode() -> str:
+            answer = ""
+            last_emit = 0.0
+            with self._lock:
+                if stopped.is_set() or token.is_cancelled:
+                    return ""
+                stream = self.model.create_chat_completion(
+                    messages=messages, stream=True, max_tokens=128, temperature=0.35,  # type: ignore[arg-type]
+                )
+                try:
+                    for part in cast(Iterator[dict[str, Any]], stream):
+                        if stopped.is_set() or token.is_cancelled:
+                            break
+                        piece = part["choices"][0]["delta"].get("content", "")  # type: ignore[index]
+                        if not isinstance(piece, str) or not piece:
+                            continue
+                        answer += piece
+                        now = time.monotonic()
+                        if now - last_emit > .045 or piece.rstrip().endswith((".", "!", "?")):
+                            loop.call_soon_threadsafe(on_text, answer.lstrip())
+                            last_emit = now
+                finally:
+                    stream.close()  # type: ignore[union-attr]
+            return answer.strip()
+
+        try:
+            return await asyncio.wait_for(asyncio.to_thread(decode), timeout=60)
+        finally:
+            stopped.set()
 
     async def generate(self, prompt: str, cancel_token: CancelToken, deadline_ms: int = 60000) -> str:
         return await self.generate_json(

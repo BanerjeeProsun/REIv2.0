@@ -1,464 +1,383 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 
 import 'package:rei_ui/bridge/protocol.dart';
 import 'package:rei_ui/state/rei_store.dart';
 import 'package:rei_ui/theme/rei_tokens.dart';
-import 'package:rei_ui/widgets/rei_components.dart';
 import 'package:rei_ui/widgets/rei_orb.dart';
 
 class ChatPage extends StatefulWidget {
-  const ChatPage({
-    super.key,
-    required this.store,
-  });
-
+  const ChatPage({super.key, required this.store, required this.onPrivacy});
   final ReiStore store;
+  final VoidCallback onPrivacy;
 
   @override
   State<ChatPage> createState() => _ChatPageState();
 }
 
 class _ChatPageState extends State<ChatPage> {
-  final _inputController = TextEditingController();
-  final _inputFocus = FocusNode();
-  final _scrollController = ScrollController();
-  bool _promptHovered = false;
-  bool _promptFocused = false;
-  int _lastMsgCount = 0;
-
-  static const _suggestionChips = [
-    'What can you do?',
-    'Check my battery and time',
-    'Open Notepad',
-    'Remember my focus goal is shipping v3',
-  ];
+  final _input = TextEditingController();
+  final _focus = FocusNode();
+  bool _typing = false;
+  bool _expanded = false;
+  String? _expandedId;
 
   @override
   void initState() {
     super.initState();
-    _inputController.addListener(() => setState(() {}));
-    _inputFocus.addListener(() {
-      if (mounted) setState(() => _promptFocused = _inputFocus.hasFocus);
-    });
-    widget.store.addListener(_onStoreChanged);
+    widget.store.addListener(_consumeDraft);
   }
 
-  void _onStoreChanged() {
+  void _consumeDraft() {
     final draft = widget.store.draftInput;
-    if (draft != null && draft.isNotEmpty) {
-      _inputController.text = draft;
-      _inputController.selection = TextSelection.collapsed(offset: draft.length);
-      widget.store.consumeDraftInput();
-      _inputFocus.requestFocus();
-    }
-
-    final count = widget.store.messages.length;
-    if (count != _lastMsgCount) {
-      _lastMsgCount = count;
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (_scrollController.hasClients) {
-          _scrollController.animateTo(
-            _scrollController.position.maxScrollExtent,
-            duration: ReiMotion.page,
-            curve: ReiMotion.curve,
-          );
-        }
-      });
-    }
+    if (draft == null) return;
+    widget.store.consumeDraftInput();
+    setState(() {
+      _typing = true;
+      _input.text = draft;
+    });
+    _focus.requestFocus();
   }
 
   @override
   void dispose() {
-    widget.store.removeListener(_onStoreChanged);
-    _inputController.dispose();
-    _inputFocus.dispose();
-    _scrollController.dispose();
+    widget.store.removeListener(_consumeDraft);
+    _input.dispose();
+    _focus.dispose();
     super.dispose();
   }
 
-  String _greeting(String userName) {
-    final hour = DateTime.now().hour;
-    final part = hour < 5
-        ? 'Good evening'
-        : hour < 12
-            ? 'Good morning'
-            : hour < 18
-                ? 'Good afternoon'
-                : 'Good evening';
-    return userName.isNotEmpty ? '$part, $userName.' : '$part.';
-  }
-
-  void _send([String? override]) {
-    final text = (override ?? _inputController.text).trim();
-    if (text.isEmpty) return;
-    widget.store.sendTextMessage(text);
-    if (override == null) {
-      _inputController.clear();
+  void _send() {
+    if (!widget.store.bridgeConnected ||
+        !widget.store.typingReady ||
+        _input.text.trim().isEmpty) {
+      return;
     }
-    _inputFocus.requestFocus();
+    widget.store.sendTextMessage(_input.text);
+    _input.clear();
+    setState(() => _typing = false);
   }
 
   @override
   Widget build(BuildContext context) {
-    final palette = ReiPalette.of(context);
     final store = widget.store;
-    final hasMessages = store.messages.isNotEmpty ||
-        store.partialTranscript.isNotEmpty;
-    final interruptible = store.coreState.isInterruptible;
-    final canSend = _inputController.text.trim().isNotEmpty;
-
-    return Center(
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: ReiSpacing.chatMaxWidth),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(
-            horizontal: ReiSpacing.s24,
-            vertical: ReiSpacing.s24,
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              if (hasMessages) ...[
-                Center(
-                  child: Column(
-                    children: [
-                      ReiOrb(
-                        state: store.coreState,
-                        size: 72,
-                        micRms: store.micRms,
-                        ttsRms: store.ttsRms,
-                        reduceMotion: store.reduceMotion,
-                        onTap: interruptible ? store.interrupt : null,
-                      ),
-                      const SizedBox(height: ReiSpacing.s10),
-                      ReiStatusCapsule(
-                        state: store.coreState,
-                        text: store.statusText,
-                        reduceMotion: store.reduceMotion,
-                      ),
-                    ],
+    final palette = ReiPalette.of(context);
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final canvas = dark ? const Color(0xff101216) : const Color(0xfff3f4f5);
+    final last = store.latestMessage;
+    final isBusy = store.coreState.isInterruptible;
+    final active =
+        !store.isLocked && (store.partialTranscript.isNotEmpty || last != null);
+    final caption = store.isLocked
+        ? 'Verify your identity'
+        : store.partialTranscript.isNotEmpty
+        ? store.partialTranscript
+        : last?.text ?? store.startupStatus;
+    final stateLabel = store.statusText == 'Transcribing…' ? store.statusText : store.isLocked
+        ? ''
+        : store.partialTranscript.isNotEmpty
+        ? 'Listening'
+        : active
+        ? (isBusy
+              ? store.statusText
+              : last?.isUser == true
+              ? 'You'
+              : 'Rei')
+        : '';
+    final battery = store.isLocked ? null : last?.presentation?['battery'];
+    final files = store.isLocked ? null : last?.presentation?['files'];
+    final percent = battery is Map ? battery['percent'] : null;
+    final expanded = _expanded && _expandedId == last?.id;
+    return ColoredBox(
+      color: canvas,
+      child: SafeArea(
+        child: Column(
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(28, 16, 24, 0),
+              child: Row(
+                children: [
+                  Text(
+                    'Rei',
+                    style: TextStyle(
+                      fontFamily: 'Inter',
+                      fontSize: 21,
+                      letterSpacing: -1.3,
+                      fontWeight: FontWeight.w600,
+                      color: palette.primary,
+                    ),
                   ),
-                ),
-                const SizedBox(height: ReiSpacing.s16),
-              ],
-
-              // Main conversation area or empty stage
-              Expanded(
-                child: hasMessages
-                    ? ListView.separated(
-                        controller: _scrollController,
-                        padding: const EdgeInsets.only(
-                          top: ReiSpacing.s8,
-                          bottom: ReiSpacing.s16,
+                  const Spacer(),
+                  if (!store.isLocked)
+                    TextButton.icon(
+                      onPressed: widget.onPrivacy,
+                      icon: const Icon(Icons.shield_outlined, size: 14),
+                      label: Text(store.privacyMode.label),
+                      style: TextButton.styleFrom(
+                        foregroundColor: palette.secondary,
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            Expanded(
+              child: LayoutBuilder(
+                builder: (context, bounds) {
+                  final size = math
+                      .min(
+                        bounds.maxWidth * .83,
+                        (bounds.maxHeight * (active ? .42 : .58)).clamp(
+                          95.0,
+                          345.0,
                         ),
-                        itemCount: store.messages.length +
-                            (store.partialTranscript.isNotEmpty ? 1 : 0),
-                        separatorBuilder: (_, _) =>
-                            const SizedBox(height: ReiSpacing.s20),
-                        itemBuilder: (context, index) {
-                          if (index >= store.messages.length) {
-                            return _UserBubble(
-                              text: '${store.partialTranscript}…',
-                              isPartial: true,
-                            );
-                          }
-                          final msg = store.messages[index];
-                          return msg.isUser
-                              ? _UserBubble(text: msg.text)
-                              : _ReiReplyRow(text: msg.text);
-                        },
                       )
-                    : SingleChildScrollView(
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            vertical: ReiSpacing.s24,
+                      .toDouble();
+                  return Center(
+                    child: SingleChildScrollView(
+                      padding: const EdgeInsets.symmetric(horizontal: 28),
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 620),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            AnimatedContainer(
+                              duration: store.reduceMotion
+                                  ? Duration.zero
+                                  : const Duration(milliseconds: 240),
+                              curve: Curves.easeOutCubic,
+                              width: size,
+                              height: size,
+                              child: ValueListenableBuilder(
+                                valueListenable: store.levels,
+                                builder: (_, levels, _) => ReiOrb(
+                                  size: size,
+                                  state:
+                                      !store.isLocked &&
+                                          !store.typingReady &&
+                                          !isBusy
+                                      ? ReiCoreState.thinking
+                                      : store.coreState,
+                                  micRms: levels.$1,
+                                  ttsRms: levels.$2,
+                                  reduceMotion: store.reduceMotion,
+                                  onTap: isBusy ? store.interrupt : null,
+                                ),
+                              ),
+                            ),
+                            if (stateLabel.isNotEmpty)
+                              Padding(
+                                padding: const EdgeInsets.only(bottom: 8),
+                                child: Text(
+                                  stateLabel,
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: palette.secondary,
+                                  ),
+                                ),
+                              ),
+                            if (percent is int)
+                              Text(
+                                '$percent%',
+                                style: TextStyle(
+                                  fontSize: 54,
+                                  fontWeight: FontWeight.w300,
+                                  color: palette.primary,
+                                ),
+                              ),
+                            Semantics(
+                              liveRegion: !isBusy,
+                              child: Text(
+                                percent is int
+                                    ? (battery['plugged_in'] == true
+                                          ? 'Connected to power'
+                                          : 'On battery')
+                                    : caption,
+                                textAlign: TextAlign.center,
+                                maxLines: expanded ? null : 3,
+                                overflow: expanded
+                                    ? null
+                                    : TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontFamily: 'Inter',
+                                  fontSize: active ? 23 : 27,
+                                  fontWeight: FontWeight.w400,
+                                  letterSpacing: -.85,
+                                  height: 1.3,
+                                  color: palette.primary,
+                                ),
+                              ),
+                            ),
+                            if (store.isLocked)
+                              Padding(
+                                padding: const EdgeInsets.only(top: 16),
+                                child: FilledButton.tonal(
+                                  onPressed: store.unlockSession,
+                                  child: const Text(
+                                    'Unlock with Windows Hello',
+                                  ),
+                                ),
+                              ),
+                            if (store.isLocked && store.lastError != null)
+                              Text(store.lastError!.userMessage),
+                            if (!store.isLocked &&
+                                last != null &&
+                                (caption.length > 95 || caption.contains('\n')))
+                              TextButton(
+                                onPressed: () => setState(() {
+                                  _expanded = !expanded;
+                                  _expandedId = last.id;
+                                }),
+                                child: Text(
+                                  expanded ? 'Show less' : 'Read more',
+                                ),
+                              ),
+                            if (files is List)
+                              for (final file in files.whereType<String>())
+                                ListTile(
+                                  leading: const Icon(
+                                    Icons.description_outlined,
+                                  ),
+                                  title: Text(
+                                    file.split(RegExp(r'[\\/]')).last,
+                                  ),
+                                  subtitle: Text(
+                                    file,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                  onTap: () => store.sendTextMessage(
+                                    'Open file "$file"',
+                                  ),
+                                ),
+                            if (active && !store.startupReady && !isBusy)
+                              Text(
+                                store.startupStatus,
+                                style: TextStyle(color: palette.secondary),
+                              ),
+                            if (store.lastError != null && !store.isLocked)
+                              TextButton(
+                                onPressed: store.dismissError,
+                                child: Text(
+                                  store.lastError!.userMessage,
+                                  textAlign: TextAlign.center,
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+            if (!store.isLocked)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 28),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 480),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (_typing)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 12),
+                          child: TextField(
+                            controller: _input,
+                            focusNode: _focus,
+                            autofocus: true,
+                            onSubmitted: (_) => _send(),
+                            decoration: InputDecoration(
+                              hintText: 'Ask Rei',
+                              filled: true,
+                              border: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(16),
+                              ),
+                              suffixIcon: IconButton(
+                                tooltip: 'Send',
+                                icon: const Icon(Icons.arrow_upward),
+                                onPressed: _send,
+                              ),
+                            ),
                           ),
-                          child: Column(
-                            mainAxisAlignment: MainAxisAlignment.center,
+                        ),
+                      DecoratedBox(
+                        decoration: BoxDecoration(
+                          color: dark ? const Color(0xff1a1d22) : Colors.white,
+                          border: Border.all(color: palette.keyline),
+                          borderRadius: BorderRadius.circular(28),
+                        ),
+                        child: TextButtonTheme(
+                          data: TextButtonThemeData(
+                            style: TextButton.styleFrom(
+                              foregroundColor: palette.primary,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 15,
+                                vertical: 14,
+                              ),
+                            ),
+                          ),
+                          child: Wrap(
+                            alignment: WrapAlignment.center,
                             children: [
-                              ReiOrb(
-                                state: store.coreState,
-                                size: 136,
-                                micRms: store.micRms,
-                                ttsRms: store.ttsRms,
-                                reduceMotion: store.reduceMotion,
-                                onTap: interruptible ? store.interrupt : null,
+                              TextButton.icon(
+                                onPressed:
+                                    !store.bridgeConnected ||
+                                        (!store.micActive &&
+                                            !store.micMuted &&
+                                            !store.micFailed)
+                                    ? null
+                                    : () => store.setMicMuted(store.micActive),
+                                icon: Icon(
+                                  store.micActive
+                                      ? Icons.mic_none_rounded
+                                      : Icons.mic_off_outlined,
+                                  size: 17,
+                                ),
+                                label: Text(
+                                  store.micFailed
+                                      ? 'Retry mic'
+                                      : store.micMuted
+                                      ? 'Unmute'
+                                      : 'Mute',
+                                ),
                               ),
-                              const SizedBox(height: ReiSpacing.s8),
-                              ReiStatusCapsule(
-                                state: store.coreState,
-                                text: store.statusText,
-                                reduceMotion: store.reduceMotion,
+                              TextButton.icon(
+                                onPressed:
+                                    store.typingReady && store.bridgeConnected
+                                    ? () {
+                                        setState(() => _typing = !_typing);
+                                        if (_typing) _focus.requestFocus();
+                                      }
+                                    : null,
+                                icon: const Icon(
+                                  Icons.keyboard_outlined,
+                                  size: 17,
+                                ),
+                                label: const Text('Type'),
                               ),
-                              const SizedBox(height: ReiSpacing.s24),
-                              Text(
-                                _greeting(store.userName),
-                                textAlign: TextAlign.center,
-                                style: ReiTypography.headline(palette.primary),
-                              ),
-                              Text(
-                                "What's on your mind?",
-                                textAlign: TextAlign.center,
-                                style: ReiTypography.headline(palette.secondary),
-                              ),
-                              const SizedBox(height: ReiSpacing.s14),
-                              Text(
-                                'Speak naturally (${store.pttHotkey}) or type below.',
-                                textAlign: TextAlign.center,
-                                style: ReiTypography.reading(palette.secondary),
-                              ),
-                              const SizedBox(height: ReiSpacing.s20),
-                              Wrap(
-                                alignment: WrapAlignment.center,
-                                spacing: ReiSpacing.s8,
-                                runSpacing: ReiSpacing.s8,
-                                children: [
-                                  for (final chip in _suggestionChips)
-                                    ReiPillButton(
-                                      label: chip,
-                                      small: true,
-                                      variant: ReiButtonVariant.outline,
-                                      onPressed: () => _send(chip),
-                                    ),
-                                ],
+                              if (isBusy)
+                                TextButton.icon(
+                                  onPressed: store.interrupt,
+                                  icon: const Icon(
+                                    Icons.stop_rounded,
+                                    size: 17,
+                                  ),
+                                  label: const Text('Stop'),
+                                ),
+                              TextButton.icon(
+                                onPressed: store.openMenu,
+                                icon: const Icon(Icons.menu_rounded, size: 17),
+                                label: const Text('Menu'),
                               ),
                             ],
                           ),
                         ),
                       ),
-              ),
-
-              // Plain-language error banner from `error.user_message`
-              if (store.lastError != null) ...[
-                Container(
-                  margin: const EdgeInsets.only(bottom: ReiSpacing.s10),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: ReiSpacing.s16,
-                    vertical: ReiSpacing.s12,
-                  ),
-                  decoration: BoxDecoration(
-                    color: palette.surface,
-                    borderRadius: BorderRadius.circular(ReiRadii.notice),
-                    border: Border.all(color: palette.error, width: 1),
-                  ),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          store.lastError!.userMessage,
-                          style: ReiTypography.body(palette.error),
-                        ),
-                      ),
-                      const SizedBox(width: ReiSpacing.s8),
-                      ReiPillButton(
-                        label: 'Dismiss',
-                        small: true,
-                        variant: ReiButtonVariant.ghost,
-                        onPressed: store.dismissError,
-                      ),
                     ],
                   ),
                 ),
-              ],
-
-              // Prompt bar
-              MouseRegion(
-                onEnter: (_) => setState(() => _promptHovered = true),
-                onExit: (_) => setState(() => _promptHovered = false),
-                child: ReiFocusRing(
-                  focused: _promptFocused,
-                  borderRadius: ReiRadii.pill,
-                  child: AnimatedContainer(
-                    duration: ReiMotion.fast,
-                    height: 56,
-                    padding: const EdgeInsets.only(
-                      left: ReiSpacing.s24,
-                      right: ReiSpacing.s10,
-                    ),
-                    decoration: BoxDecoration(
-                      color: (_promptHovered && !_promptFocused)
-                          ? palette.fieldFillHover
-                          : palette.fieldFill,
-                      borderRadius: BorderRadius.circular(ReiRadii.pill),
-                      border: Border.all(
-                        color: (_promptFocused || _promptHovered)
-                            ? palette.secondary
-                            : palette.borderStrong,
-                        width: 1,
-                      ),
-                    ),
-                    child: Row(
-                      children: [
-                        Container(
-                          width: 6,
-                          height: 6,
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            color: store.coreState == ReiCoreState.idle
-                                ? palette.secondary
-                                : store.coreState == ReiCoreState.locked
-                                    ? palette.error
-                                    : palette.primary,
-                          ),
-                        ),
-                        const SizedBox(width: ReiSpacing.s12),
-                        Expanded(
-                          child: TextField(
-                            controller: _inputController,
-                            focusNode: _inputFocus,
-                            style: ReiTypography.reading(palette.primary),
-                            onSubmitted: (_) => _send(),
-                            decoration: InputDecoration(
-                              isDense: true,
-                              border: InputBorder.none,
-                              contentPadding: EdgeInsets.zero,
-                              hintText: switch (store.coreState) {
-                                ReiCoreState.speaking =>
-                                  'Speaking. Press Esc or say “stop”',
-                                ReiCoreState.thinking =>
-                                  'Thinking. Press Esc to stop',
-                                ReiCoreState.listening =>
-                                  'Listening… or type a message',
-                                ReiCoreState.locked =>
-                                  'Session locked — unlock to continue',
-                                ReiCoreState.idle => 'Message Rei',
-                              },
-                              hintStyle:
-                                  ReiTypography.reading(palette.secondary),
-                            ),
-                          ),
-                        ),
-                        if (interruptible) ...[
-                          Container(
-                            height: 20,
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: ReiSpacing.s6,
-                            ),
-                            decoration: BoxDecoration(
-                              borderRadius:
-                                  BorderRadius.circular(ReiRadii.keycap),
-                              border: Border.all(
-                                color: palette.border,
-                                width: 1,
-                              ),
-                            ),
-                            child: Center(
-                              child: Text(
-                                'Esc',
-                                style: ReiTypography.utilityNav(
-                                  palette.secondary,
-                                ),
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: ReiSpacing.s8),
-                        ],
-                        if (canSend)
-                          ReiIconButton(
-                            iconAsset: 'assets/icons/send.svg',
-                            tooltip: 'Send',
-                            variant: ReiButtonVariant.primary,
-                            onPressed: _send,
-                          )
-                        else if (interruptible)
-                          ReiIconButton(
-                            iconAsset: 'assets/icons/stop.svg',
-                            tooltip: 'Stop',
-                            variant: ReiButtonVariant.capsule,
-                            onPressed: store.interrupt,
-                          )
-                        else
-                          ReiIconButton(
-                            iconAsset: 'assets/icons/mic.svg',
-                            tooltip: store.pttPressed
-                                ? 'Stop listening (${store.pttHotkey})'
-                                : 'Push to talk (${store.pttHotkey})',
-                            variant: ReiButtonVariant.capsule,
-                            active: store.pttPressed ||
-                                store.coreState == ReiCoreState.listening,
-                            onPressed: store.togglePtt,
-                          ),
-                      ],
-                    ),
-                  ),
-                ),
               ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _UserBubble extends StatelessWidget {
-  const _UserBubble({required this.text, this.isPartial = false});
-
-  final String text;
-  final bool isPartial;
-
-  @override
-  Widget build(BuildContext context) {
-    final palette = ReiPalette.of(context);
-    return Align(
-      alignment: Alignment.centerRight,
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 520),
-        child: Container(
-          padding: const EdgeInsets.symmetric(
-            horizontal: ReiSpacing.s20,
-            vertical: ReiSpacing.s12,
-          ),
-          decoration: BoxDecoration(
-            color: palette.surfaceAlt,
-            borderRadius: BorderRadius.circular(ReiRadii.nav),
-            border: Theme.of(context).brightness == Brightness.light
-                ? Border.all(color: palette.border, width: 1)
-                : null,
-          ),
-          child: Text(
-            text,
-            style: ReiTypography.reading(
-              isPartial ? palette.secondary : palette.primary,
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _ReiReplyRow extends StatelessWidget {
-  const _ReiReplyRow({required this.text});
-
-  final String text;
-
-  @override
-  Widget build(BuildContext context) {
-    final palette = ReiPalette.of(context);
-    return Align(
-      alignment: Alignment.centerLeft,
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 640),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Container(
-              margin: const EdgeInsets.only(top: 6),
-              width: 12,
-              height: 12,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                border: Border.all(color: palette.primary, width: 1.5),
-              ),
-            ),
-            const SizedBox(width: ReiSpacing.s14),
-            Expanded(
-              child: SelectableText(
-                text,
-                style: ReiTypography.reading(palette.primary),
-              ),
-            ),
           ],
         ),
       ),

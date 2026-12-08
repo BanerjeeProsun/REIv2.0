@@ -30,6 +30,7 @@ class Speaker:
         echo_tail_s: float = 0.4,
         barge_in_enabled: bool = False,
     ) -> None:
+        self.on_error: Callable[[str], None] = lambda message: None
         self.tts = tts
         self.aec = aec
         self.on_level = on_level
@@ -78,13 +79,22 @@ class Speaker:
             self.current_text = text
             self.aec.mark_playback_active(True)
             try:
-                if on_start:
-                    on_start()
-                await self.tts.speak(text, token, self.on_level)
+                started = False
+
+                def level(value: float) -> None:
+                    nonlocal started
+                    if value > 0 and not started:
+                        started = True
+                        if on_start:
+                            on_start()
+                    self.on_level(value)
+
+                await self.tts.speak(text, token, level)
             except asyncio.CancelledError:
                 raise
             except Exception as e:
                 logger.exception("TTS output failed: %s", e)
+                self.on_error(str(e))
             finally:
                 self._current = None
                 self.on_level(0.0)

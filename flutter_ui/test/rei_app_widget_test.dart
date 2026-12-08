@@ -58,6 +58,9 @@ Future<void> _cleanup(
 }
 
 Future<void> _loadTestFonts() async {
+  final icons = FontLoader('MaterialIcons');
+  icons.addFont(rootBundle.load('fonts/MaterialIcons-Regular.otf'));
+  await icons.load();
   final fontFiles = {
     'Inter': [
       'assets/fonts/Inter-Light.ttf',
@@ -142,7 +145,9 @@ void main() {
     await tester.pumpWidget(ReiApp(store: h.store));
     await _pumpFrames(tester);
 
-    expect(find.text("What's on your mind?"), findsOneWidget);
+    expect(find.text('Warming up systems…'), findsOneWidget);
+    expect(find.byType(TextField), findsNothing);
+    expect(find.text('Menu'), findsOneWidget);
 
     // Ctrl+2 -> Activity
     await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
@@ -192,6 +197,43 @@ void main() {
     await _pumpFrames(tester);
     expect(find.textContaining('Say: "Open Notepad"'), findsNothing);
 
+    await _cleanup(tester, h);
+  });
+
+  testWidgets('Ready controls, streaming replies, history and battery result', (tester) async {
+    final h = await _createTestHarness();
+    await tester.pumpWidget(ReiApp(store: h.store));
+    h.transport.pushServerEnvelope('settings.snapshot', {
+      'startup_status': 'Systems online. Ready when you are.',
+      'startup_ready': true, 'typing_ready': true, 'mic_active': true,
+    });
+    await _pumpFrames(tester);
+    expect(find.text('Systems online. Ready when you are.'), findsOneWidget);
+    await tester.tap(find.text('Type'));
+    await _pumpFrames(tester);
+    await tester.enterText(find.byType(TextField), 'Explain gravity');
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await _pumpFrames(tester);
+    expect(h.transport.sentFrames.last, contains('Explain gravity'));
+    for (final text in ['Mass', 'Mass attracts mass.']) {
+      h.transport.pushServerEnvelope('reply', {'turn_id':'answer', 'text':text});
+    }
+    await _pumpFrames(tester);
+    expect(h.store.messages.length, 2);
+    expect(find.text('Mass attracts mass.'), findsOneWidget);
+    await tester.tap(find.text('Mute'));
+    expect(h.transport.sentFrames.last, contains('"mic_muted":true'));
+    h.transport.pushServerEnvelope('reply', {
+      'turn_id':'battery', 'text':'Battery is at 82%, plugged in.',
+      'presentation': {'battery': {'percent':82,'plugged_in':true}},
+    });
+    await _pumpFrames(tester);
+    expect(find.text('82%'), findsOneWidget);
+    await tester.tap(find.text('Menu'));
+    await _pumpFrames(tester);
+    await tester.tap(find.text('History'));
+    await _pumpFrames(tester);
+    expect(find.text('Explain gravity'), findsOneWidget);
     await _cleanup(tester, h);
   });
 
@@ -315,6 +357,7 @@ void main() {
   });
 
   testWidgets('Golden: Dark theme Chat stage', (tester) async {
+    ReiOrb.debugForceFallbackPainter = false;
     tester.view.physicalSize = const Size(1180, 780);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
@@ -327,7 +370,10 @@ void main() {
       'privacy_mode': 'local_only',
       'user_name': 'Prosun',
       'needs_setup': false,
-      'mic_active': false,
+      'mic_active': true,
+      'typing_ready': true,
+      'startup_ready': true,
+      'startup_status': 'Systems online. Ready when you are.',
       'stt_backend': 'faster-whisper (base)',
       'tts_backend': 'qwen3-tts',
       'llm_backend': 'llama.cpp',
@@ -346,6 +392,7 @@ void main() {
   });
 
   testWidgets('Golden: Light theme Chat stage', (tester) async {
+    ReiOrb.debugForceFallbackPainter = false;
     tester.view.physicalSize = const Size(1180, 780);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
@@ -358,7 +405,10 @@ void main() {
       'privacy_mode': 'local_plus_web',
       'user_name': 'Prosun',
       'needs_setup': false,
-      'mic_active': false,
+      'mic_active': true,
+      'typing_ready': true,
+      'startup_ready': true,
+      'startup_status': 'Systems online. Ready when you are.',
       'stt_backend': 'faster-whisper (base)',
       'tts_backend': 'qwen3-tts',
       'llm_backend': 'llama.cpp',
@@ -372,19 +422,6 @@ void main() {
       find.byType(ReiApp),
       matchesGoldenFile('goldens/chat_light.png'),
     );
-
-    // Also copy generated golden screenshots to conversation artifact dir if present
-    final artifactDir = Directory(
-      r'C:\Users\Prosun\.gemini\antigravity\brain\d966be23-2961-4f8b-86ed-a70da2383edf',
-    );
-    if (artifactDir.existsSync()) {
-      for (final name in ['chat_dark.png', 'chat_light.png']) {
-        final src = File('test/goldens/$name');
-        if (src.existsSync()) {
-          src.copySync('${artifactDir.path}${Platform.pathSeparator}$name');
-        }
-      }
-    }
 
     await _cleanup(tester, h);
   });

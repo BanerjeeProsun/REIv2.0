@@ -212,7 +212,8 @@ class TranscriptPayload {
 }
 
 class ReplyPayload {
-  const ReplyPayload({required this.text, this.turnId});
+  const ReplyPayload({required this.text, this.turnId, this.presentation});
+  final Map<String, dynamic>? presentation;
 
   final String text;
   final String? turnId;
@@ -220,6 +221,7 @@ class ReplyPayload {
   factory ReplyPayload.fromJson(Map<String, dynamic> json) => ReplyPayload(
         text: json['text']?.toString() ?? '',
         turnId: json['turn_id']?.toString(),
+        presentation: json['presentation'] as Map<String, dynamic>?,
       );
 }
 
@@ -468,17 +470,32 @@ class SettingsSnapshotPayload {
     required this.micActive,
     required this.sttBackend,
     required this.ttsBackend,
+    this.voiceReady = false,
+    this.voiceOptions = const [], this.voiceChoice = "", this.voiceError = "",
     required this.llmBackend,
+    this.startupStatus = 'Warming up systems…',
+    this.startupReady = false,
+    this.typingReady = false,
+    this.micMuted = false,
+    this.micFailed = false,
     this.themeMode = 'dark',
     this.nowPlaying,
   });
 
   final ReiPrivacyMode privacyMode;
   final String userName;
+  final String startupStatus;
+  final bool startupReady;
+  final bool typingReady;
+  final bool micMuted;
+  final bool micFailed;
   final bool needsSetup;
   final bool micActive;
   final String sttBackend;
   final String ttsBackend;
+  final bool voiceReady;
+  final List<String> voiceOptions;
+  final String voiceChoice, voiceError;
   final String llmBackend;
   final String themeMode;
   final NowPlayingInfo? nowPlaying;
@@ -488,9 +505,18 @@ class SettingsSnapshotPayload {
     return SettingsSnapshotPayload(
       privacyMode: ReiPrivacyMode.fromWire(json['privacy_mode']?.toString()),
       userName: (json['user_name'] ?? json['display_name'] ?? '').toString(),
+      startupStatus: json['startup_status']?.toString() ?? 'Warming up systems…',
+      startupReady: json['startup_ready'] == true,
+      typingReady: json['typing_ready'] == true,
+      micMuted: json['mic_muted'] == true,
+      micFailed: json['mic_failed'] == true,
       needsSetup: json['needs_setup'] == true,
       micActive: json['mic_active'] == true,
       sttBackend: json['stt_backend']?.toString() ?? 'faster-whisper (base)',
+      voiceReady: json['voice_ready'] == true,
+      voiceOptions: (json['voice_options'] as List? ?? const []).whereType<String>().toList(),
+      voiceChoice: json['voice_choice']?.toString() ?? '',
+      voiceError: json['voice_error']?.toString() ?? '',
       ttsBackend: json['tts_backend']?.toString() ?? 'kokoro-onnx',
       llmBackend: json['llm_backend']?.toString() ?? 'llama.cpp + NIM',
       themeMode: json['theme_mode']?.toString() ?? 'dark',

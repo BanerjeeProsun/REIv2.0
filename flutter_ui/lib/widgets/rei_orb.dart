@@ -42,11 +42,22 @@ class ReiOrb extends StatefulWidget {
   State<ReiOrb> createState() => _ReiOrbState();
 }
 
+class _OrbMotion extends ChangeNotifier {
+  double time = 0;
+  double energy = 0;
+  void update(double elapsed, double level) {
+    time = elapsed;
+    energy = level;
+    notifyListeners();
+  }
+}
+
 class _ReiOrbState extends State<ReiOrb> with SingleTickerProviderStateMixin {
   static Future<ui.FragmentProgram>? _cachedProgram;
 
   late final Ticker _ticker;
-  ui.FragmentProgram? _program;
+  ui.FragmentShader? _shader;
+  final _motion = _OrbMotion();
   bool _shaderFailed = false;
   double _elapsedSeconds = 0.0;
   Duration _lastTick = Duration.zero;
@@ -81,26 +92,34 @@ class _ReiOrbState extends State<ReiOrb> with SingleTickerProviderStateMixin {
 
   Future<void> _initShader() async {
     if (widget.forceFallbackPainter || ReiOrb.debugForceFallbackPainter) {
+      if (!mounted) return;
       setState(() {
-        _program = null;
+        _shader?.dispose();
+        _shader = null;
         _shaderFailed = true;
       });
       return;
     }
     try {
-      final loader = widget.shaderLoader ??
-          () => _cachedProgram ??=
-              ui.FragmentProgram.fromAsset('shaders/rei_orb.frag');
+      final loader =
+          widget.shaderLoader ??
+          () => _cachedProgram ??= ui.FragmentProgram.fromAsset(
+            'shaders/rei_orb.frag',
+          );
       final program = await loader();
       if (!mounted) return;
+      if (!mounted) return;
       setState(() {
-        _program = program;
+        _shader?.dispose();
+        _shader = program.fragmentShader();
         _shaderFailed = false;
       });
     } catch (_) {
       if (!mounted) return;
+      if (!mounted) return;
       setState(() {
-        _program = null;
+        _shader?.dispose();
+        _shader = null;
         _shaderFailed = true;
       });
     }
@@ -129,41 +148,40 @@ class _ReiOrbState extends State<ReiOrb> with SingleTickerProviderStateMixin {
         ? (1.0 - math.exp(-dt * 18.0))
         : (1.0 - math.exp(-dt * 7.5));
     _smoothedEnergy += (target - _smoothedEnergy) * alpha;
-    if (mounted) {
-      setState(() {});
-    }
+    _motion.update(_elapsedSeconds, _smoothedEnergy);
   }
 
   @override
   void dispose() {
     _ticker.dispose();
+    _shader?.dispose();
+    _motion.dispose();
     super.dispose();
   }
 
   double get _stateIndex => switch (widget.state) {
-        ReiCoreState.idle => 0.0,
-        ReiCoreState.listening => 1.0,
-        ReiCoreState.thinking => 2.0,
-        ReiCoreState.speaking => 3.0,
-        ReiCoreState.locked => 4.0,
-      };
+    ReiCoreState.idle => 0.0,
+    ReiCoreState.listening => 1.0,
+    ReiCoreState.thinking => 2.0,
+    ReiCoreState.speaking => 3.0,
+    ReiCoreState.locked => 4.0,
+  };
 
   @override
   Widget build(BuildContext context) {
     final palette = ReiPalette.of(context);
     final interruptible = widget.state.isInterruptible && widget.onTap != null;
-    final energy = widget.reduceMotion ? _targetEnergy() : _smoothedEnergy;
+    if (widget.reduceMotion) _motion.energy = _targetEnergy();
 
     Widget orbPaint = SizedBox(
       width: widget.size,
       height: widget.size,
       child: RepaintBoundary(
         child: CustomPaint(
-          painter: (!_shaderFailed && _program != null)
+          painter: (!_shaderFailed && _shader != null)
               ? _ReiOrbShaderPainter(
-                  program: _program!,
-                  time: _elapsedSeconds,
-                  energy: energy,
+                  shader: _shader!,
+                  motion: _motion,
                   stateIndex: _stateIndex,
                   reduceMotion: widget.reduceMotion,
                   inkColor: palette.primary,
@@ -171,8 +189,7 @@ class _ReiOrbState extends State<ReiOrb> with SingleTickerProviderStateMixin {
                   accentColor: palette.tertiary,
                 )
               : _ReiOrbFallbackPainter(
-                  time: _elapsedSeconds,
-                  energy: energy,
+                  motion: _motion,
                   state: widget.state,
                   reduceMotion: widget.reduceMotion,
                   inkColor: palette.primary,
@@ -208,19 +225,19 @@ class _ReiOrbState extends State<ReiOrb> with SingleTickerProviderStateMixin {
 
 class _ReiOrbShaderPainter extends CustomPainter {
   const _ReiOrbShaderPainter({
-    required this.program,
-    required this.time,
-    required this.energy,
+    required this.shader,
+    required this.motion,
     required this.stateIndex,
     required this.reduceMotion,
     required this.inkColor,
     required this.bgColor,
     required this.accentColor,
-  });
+  }) : super(repaint: motion);
 
-  final ui.FragmentProgram program;
-  final double time;
-  final double energy;
+  final ui.FragmentShader shader;
+  final _OrbMotion motion;
+  double get time => motion.time;
+  double get energy => motion.energy;
   final double stateIndex;
   final bool reduceMotion;
   final Color inkColor;
@@ -229,7 +246,6 @@ class _ReiOrbShaderPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    final shader = program.fragmentShader();
     shader
       ..setFloat(0, size.width)
       ..setFloat(1, size.height)
@@ -256,8 +272,8 @@ class _ReiOrbShaderPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _ReiOrbShaderPainter oldDelegate) {
-    return oldDelegate.time != time ||
-        oldDelegate.energy != energy ||
+    return reduceMotion ||
+        oldDelegate.motion != motion ||
         oldDelegate.stateIndex != stateIndex ||
         oldDelegate.reduceMotion != reduceMotion ||
         oldDelegate.inkColor != inkColor ||
@@ -271,17 +287,17 @@ class _ReiOrbShaderPainter extends CustomPainter {
 /// with faint accent-blue edge.
 class _ReiOrbFallbackPainter extends CustomPainter {
   const _ReiOrbFallbackPainter({
-    required this.time,
-    required this.energy,
+    required this.motion,
     required this.state,
     required this.reduceMotion,
     required this.inkColor,
     required this.bgColor,
     required this.accentColor,
-  });
+  }) : super(repaint: motion);
 
-  final double time;
-  final double energy;
+  final _OrbMotion motion;
+  double get time => motion.time;
+  double get energy => motion.energy;
   final ReiCoreState state;
   final bool reduceMotion;
   final Color inkColor;
@@ -300,14 +316,12 @@ class _ReiOrbFallbackPainter extends CustomPainter {
     // Outer monochrome aurora bloom with faint accent edge
     final rimTint = Color.lerp(inkColor, accentColor, 0.28)!;
     final outerPaint = Paint()
-      ..shader = ui.Gradient.radial(
-        center,
-        baseR * 1.55,
-        [
-          rimTint.withValues(alpha: (0.14 + energy * 0.22) * (isLocked ? 0.3 : 1.0)),
-          rimTint.withValues(alpha: 0.0),
-        ],
-      );
+      ..shader = ui.Gradient.radial(center, baseR * 1.55, [
+        rimTint.withValues(
+          alpha: (0.14 + energy * 0.22) * (isLocked ? 0.3 : 1.0),
+        ),
+        rimTint.withValues(alpha: 0.0),
+      ]);
     canvas.drawCircle(center, baseR * 1.55, outerPaint);
 
     // Organic deformed aurora path
@@ -315,7 +329,8 @@ class _ReiOrbFallbackPainter extends CustomPainter {
     const steps = 48;
     for (int i = 0; i <= steps; i++) {
       final theta = (i / steps) * math.pi * 2;
-      final wave = math.sin(theta * 3 + time * 1.4 * motion) * 0.035 +
+      final wave =
+          math.sin(theta * 3 + time * 1.4 * motion) * 0.035 +
           math.cos(theta * 2 - time * 0.9 * motion) * 0.025;
       final r = baseR * (1.0 + wave * (0.4 + energy) * (isLocked ? 0.15 : 1.0));
       final pt = Offset(
@@ -339,11 +354,42 @@ class _ReiOrbFallbackPainter extends CustomPainter {
           center + Offset(-baseR * 0.18, -baseR * 0.18),
           baseR * 1.1,
           [
-            inkColor.withValues(alpha: (0.16 + energy * 0.18) * (isLocked ? 0.35 : 1.0)),
+            inkColor.withValues(
+              alpha: (0.16 + energy * 0.18) * (isLocked ? 0.35 : 1.0),
+            ),
             bgColor.withValues(alpha: 0.0),
           ],
         ),
     );
+
+    canvas.save();
+    canvas.clipPath(blobPath);
+    canvas.translate(center.dx, center.dy);
+    canvas.rotate(-0.36);
+    for (int strand = -12; strand <= 12; strand++) {
+      final path = Path();
+      for (int sample = 0; sample <= 60; sample++) {
+        final x = sample / 30 - 1;
+        final depth = math.sqrt(math.max(0, 1 - x * x));
+        final y =
+            (0.30 * math.sin(3.5 * x + time * 0.3) + strand * 0.028) * depth;
+        if (sample == 0) {
+          path.moveTo(x * baseR, y * baseR);
+        } else {
+          path.lineTo(x * baseR, y * baseR);
+        }
+      }
+      canvas.drawPath(
+        path,
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = strand == 0 ? 1.55 : 0.8
+          ..color = rimTint.withValues(
+            alpha: strand == 0 ? .88 : .28 * (1 - strand.abs() / 13),
+          ),
+      );
+    }
+    canvas.restore();
 
     // Crisp hairline rim with faint accent-blue tint
     canvas.drawPath(
@@ -355,16 +401,18 @@ class _ReiOrbFallbackPainter extends CustomPainter {
           alpha: isLocked
               ? 0.35
               : state == ReiCoreState.idle
-                  ? 0.65
-                  : 0.92,
+              ? 0.65
+              : 0.92,
         ),
     );
 
     // Listening ripples
-    if (state == ReiCoreState.listening && !reduceMotion) {
+    if ((state == ReiCoreState.listening || state == ReiCoreState.speaking) && !reduceMotion) {
       for (int i = 0; i < 2; i++) {
         final phase = ((time * 0.45) + i * 0.5) % 1.0;
-        final rippleR = baseR * (0.95 + phase * 0.65);
+        final rippleR = state == ReiCoreState.listening
+            ? baseR * (1.06 - phase * .24)
+            : baseR * (.56 + phase * (.52 + energy * .18));
         canvas.drawCircle(
           center,
           rippleR,
@@ -396,8 +444,8 @@ class _ReiOrbFallbackPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _ReiOrbFallbackPainter oldDelegate) {
-    return oldDelegate.time != time ||
-        oldDelegate.energy != energy ||
+    return reduceMotion ||
+        oldDelegate.motion != motion ||
         oldDelegate.state != state ||
         oldDelegate.reduceMotion != reduceMotion ||
         oldDelegate.inkColor != inkColor ||

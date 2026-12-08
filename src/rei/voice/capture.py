@@ -27,9 +27,11 @@ class AudioCapture:
         elif status:
             print(f"Audio capture warning: {status}")
 
+        samples = indata.copy()  # PortAudio reuses its buffer once the callback returns.
+
         def _safe_put() -> None:
             try:
-                self.queue.put_nowait(indata.copy())
+                self.queue.put_nowait(samples)
             except asyncio.QueueFull:
                 pass
 

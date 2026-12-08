@@ -714,7 +714,7 @@ def test_rei_core_console_script_entrypoint() -> None:
 
 
 @pytest.mark.asyncio
-async def test_session_lock_enforced_until_unlock_and_speaks_display_name_only() -> None:
+async def test_session_lock_enforced_and_greeting_requires_verified_readiness() -> None:
     token = secrets.token_hex(32)
     spoken: list[str] = []
 
@@ -724,6 +724,8 @@ async def test_session_lock_enforced_until_unlock_and_speaks_display_name_only()
 
         async def say(self, text: str, **_kwargs: Any) -> None:
             spoken.append(text)
+            if _kwargs.get("on_start"):
+                _kwargs["on_start"]()
 
     class _FakeAuth:
         def __init__(self, should_pass: bool) -> None:
@@ -797,7 +799,14 @@ async def test_session_lock_enforced_until_unlock_and_speaks_display_name_only()
         assert "settings.snapshot" in unlocked_types
         assert rt2.locked is False
         await asyncio.sleep(0.05)
-        assert spoken == ["Prosun"]
+        assert spoken == []
+        rt2._turn_sequence = 1  # An early hello during warmup must not suppress the greeting.
+        for stage in ("planner", "speaker", "mic"):
+            rt2._set_stage(stage, "ready")
+        await asyncio.sleep(0)
+        rt2.emit_settings_snapshot()
+        await asyncio.sleep(0)
+        assert spoken == ["Systems online. Ready when you are."]
         await c2.close()
         await rt2.shutdown()
     finally:

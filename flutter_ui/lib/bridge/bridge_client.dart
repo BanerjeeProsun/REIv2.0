@@ -97,6 +97,7 @@ class ProcessReiCoreTransport implements ReiBridgeTransport {
     if (_disposed) return;
 
     final env = Map<String, String>.from(Platform.environment)
+      ..['PYTHONIOENCODING'] = 'utf-8'
       ..['REI_BRIDGE_TOKEN'] = token
       ..['REI_PARENT_PID'] = pid.toString();
 
@@ -302,6 +303,10 @@ class ReiBridgeClient {
     } catch (e, st) {
       _logWarning('Bridge connection failed: $e');
       developer.log('Bridge connect failure', name: 'ReiBridgeClient', error: e, stackTrace: st);
+      if (!_messagesController.isClosed) {
+        _messagesController.add(BridgeErrorMessage(BridgeErrorPayload(code: 'CORE_UNAVAILABLE',
+          userMessage: 'Core unavailable. Reconnecting…')));
+      }
       _setConnected(false);
       _scheduleReconnect();
     }

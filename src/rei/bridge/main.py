@@ -69,16 +69,18 @@ async def run_core(
             signal.signal(sig, lambda *_args: loop.call_soon_threadsafe(trigger_shutdown))
 
     try:
+        # Advertise the listening socket before synchronous model construction.
+        # The event loop dispatches the first handshake after runtime hooks are installed.
+        port = await server.start()
+        watchdog.start()
+        advertise_port(port)
         if minimal:
             runtime = BridgeCoreRuntime(server)
         else:
             runtime = build_headless_runtime(server)
 
-        port = await server.start()
-        watchdog.start()
-        advertise_port(port)
         if not minimal:
-            asyncio.create_task(runtime.warmup())
+            runtime.start_warmup()
 
         if ready_timeout_s is not None:
             try:

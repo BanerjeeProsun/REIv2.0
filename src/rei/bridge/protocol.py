@@ -106,6 +106,7 @@ class ReplyPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
     text: str
     turn_id: str | None = None
+    presentation: dict[str, Any] | None = None
 
 
 class ConfirmRequestPayload(BaseModel):
@@ -186,6 +187,15 @@ class SettingsSnapshotPayload(BaseModel):
     user_name: str
     display_name: str = "Prosun"
     needs_setup: bool
+    startup_status: str = "Warming up systems…"
+    voice_options: list[str] = Field(default_factory=list)
+    voice_ready: bool = False
+    voice_choice: str = ""
+    voice_error: str = ""
+    startup_ready: bool = False
+    typing_ready: bool = False
+    mic_muted: bool = False
+    mic_failed: bool = False
     mic_active: bool
     stt_backend: str
     tts_backend: str

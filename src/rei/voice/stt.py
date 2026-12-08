@@ -96,7 +96,7 @@ class SpeechToText:
         self._warmed = True
         return (time.perf_counter() - t0) * 1000.0
 
-    async def transcribe(self, audio: np.ndarray, cancel_token: CancelToken) -> str:
+    async def transcribe(self, audio: np.ndarray, cancel_token: CancelToken, *, beam_size: int = 5) -> str:
         """Transcribe an audio chunk. Audio must be 16kHz float32."""
         cancel_token.raise_if_cancelled()
 
@@ -106,7 +106,7 @@ class SpeechToText:
         def _transcribe_sync() -> str:
             segments, _ = self.model.transcribe(
                 audio,
-                beam_size=5,
+                beam_size=beam_size,
                 language=self.language,
                 # Whisper's own VAD trims non-speech, and not conditioning on
                 # previous text stops one phantom phrase from seeding the next

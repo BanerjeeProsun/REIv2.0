@@ -308,6 +308,7 @@ class EgressGate:
         json_body: dict[str, Any],
         timeout: Any = None,
         data_class: DataClass = DataClass.C0,
+        on_line: Callable[[str], None] | None = None,
     ) -> Any:
         import httpx
 
@@ -331,7 +332,13 @@ class EgressGate:
         payload_digest = hashlib.sha256(str(redacted_payload).encode()).hexdigest()
 
         async with httpx.AsyncClient(timeout=timeout) as client:
-            response = await client.post(url, headers=headers, json=redacted_payload)
+            if on_line is None:
+                response = await client.post(url, headers=headers, json=redacted_payload)
+            else:
+                async with client.stream("POST", url, headers=headers, json=redacted_payload) as response:
+                    response.raise_for_status()
+                    async for line in response.aiter_lines():
+                        on_line(line)
 
         self._record_audit(
             "egress_http_post",

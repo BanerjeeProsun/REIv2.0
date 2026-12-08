@@ -7,6 +7,7 @@ import importlib
 import inspect
 import logging
 import os
+import re
 import secrets
 import time
 import uuid
@@ -249,6 +250,19 @@ class BridgeCoreRuntime:
         self._audit_subscribed = False
         self._audit_listener: Callable[[dict[str, Any]], None] | None = None
 
+        self._startup = {"planner": "pending", "speaker": "pending", "mic": "pending"}
+        self._greeted = False
+        self._greeting_task: asyncio.Task[None] | None = None
+        self.voice_options: list[str] = []
+        self.voice_choice = ""
+        self._voice_ready_event = asyncio.Event()
+        self._voice_error = ""
+        self._voice_factory: Callable[[str], Any] | None = None
+        self._voice_file: Path | None = None
+        self._sidecar: Any = None
+        self._voice_lock = asyncio.Lock()
+        self._ui_attached = False
+        self._mic_muted = False
         self.mic_active = False
         self.theme_mode: ThemeModeValue = "dark"
         self.state: BridgeStateValue = "locked" if self.locked else "idle"
@@ -256,6 +270,10 @@ class BridgeCoreRuntime:
         self._tts_rms = 0.0
         self._last_level_ts = 0.0
         self._turn_lock = asyncio.Lock()
+        self._playback: asyncio.Task[None] | None = None
+        self._turn_sequence = 0
+        self._dialogue_in_progress = False
+        self._dialogue_history: list[dict[str, str]] = []
         self._active_turns = 0
         self._current_token: CancelToken | None = None
         self._current_task: asyncio.Task[None] | None = None
@@ -333,8 +351,8 @@ class BridgeCoreRuntime:
         tk: Any = "final" if kind == "final" else "partial"
         self.server.send(Envelope.build("transcript", TranscriptPayload(kind=tk, text=text, utterance_id=utterance_id)))
 
-    def emit_reply(self, text: str, turn_id: str | None = None) -> None:
-        self.server.send(Envelope.build("reply", ReplyPayload(text=text, turn_id=turn_id)))
+    def emit_reply(self, text: str, turn_id: str | None = None, presentation: dict[str, Any] | None = None) -> None:
+        self.server.send(Envelope.build("reply", ReplyPayload(text=text, turn_id=turn_id, presentation=presentation)))
 
     def emit_error(self, code: str, user_message: str) -> None:
         self.server.send(Envelope.build("error", ErrorPayload(code=code, user_message=user_message)))
@@ -412,6 +430,31 @@ class BridgeCoreRuntime:
         active = getattr(tts, "active_backend", None)
         return str(active) if active else self.tts_backend
 
+    def _set_stage(self, stage: str, value: str) -> None:
+        if self._startup[stage] == value:
+            return
+        self._startup[stage] = value
+        if self._ui_attached and not self.locked:
+            self.emit_settings_snapshot()
+
+    def _startup_status(self) -> str:
+        stages = self._startup
+        if stages["planner"] == "failed":
+            return "Language model unavailable. Local commands still work."
+        if stages["planner"] == "pending":
+            return "Warming up the language model…"
+        if self._mic_muted:
+            return "Microphone muted."
+        if stages["mic"] == "failed":
+            return "Typing ready. Microphone unavailable."
+        if stages["speaker"] == "failed":
+            return f"{self.voice_choice or 'Voice output'} unavailable. Retry in Voice settings."
+        if stages["mic"] == "pending":
+            return "Preparing speech recognition…"
+        if stages["speaker"] == "pending":
+            return f"Listening · Preparing {self.voice_choice or 'voice output'}…"
+        return "Systems online. Ready when you are."
+
     def emit_settings_snapshot(self) -> None:
         mode = self._privacy_mode()
         mode_val, _ = _PRIVACY_LABELS[mode]
@@ -423,6 +466,12 @@ class BridgeCoreRuntime:
                 needs_setup = True
             elif isinstance(profile, dict):
                 user_name = str(profile.get("name", "")).strip().split(" ")[0]
+        online = all(value == "ready" for value in self._startup.values()) and not self._mic_muted
+        if online and not self.locked and self.server.has_client and not needs_setup and not self._greeted:
+            if (self.speaker is not None and not self._active_turns
+                    and (self._playback is None or self._playback.done() or self._playback is asyncio.current_task())
+                    and (self._greeting_task is None or self._greeting_task.done())):
+                self._greeting_task = self._spawn(self._speak_ready_greeting())
         self.server.send(
             Envelope.build(
                 "settings.snapshot",
@@ -431,6 +480,15 @@ class BridgeCoreRuntime:
                     user_name=user_name,
                     display_name=self.display_name,
                     needs_setup=needs_setup,
+                    startup_status=self._startup_status(),
+                    startup_ready=online,
+                    typing_ready=self._startup["planner"] != "pending",
+                    voice_ready=self._startup["speaker"] == "ready",
+                    voice_options=self.voice_options,
+                    voice_choice=self.voice_choice,
+                    voice_error=self._voice_error,
+                    mic_muted=self._mic_muted,
+                    mic_failed=self._startup["mic"] == "failed",
                     mic_active=self.mic_active,
                     stt_backend=self.stt_backend,
                     tts_backend=self._current_tts_backend(),
@@ -490,6 +548,7 @@ class BridgeCoreRuntime:
         self.emit_rest_state()
 
     async def _on_client_connect(self) -> None:
+        self._ui_attached = True
         if self._loop is None:
             self._loop = asyncio.get_running_loop()
         if self.locked:
@@ -516,7 +575,8 @@ class BridgeCoreRuntime:
         elif env.type == "ptt.start":
             if self.on_ptt_start is not None:
                 await self.on_ptt_start()
-            self.emit_state("listening")
+            if not self._mic_muted:
+                self.emit_state("listening")
         elif env.type == "ptt.stop":
             had_voice = self.voice_loop is not None
             if self.on_ptt_stop is not None:
@@ -545,6 +605,13 @@ class BridgeCoreRuntime:
             self.emit_memory_list()
         elif env.type == "settings.set":
             ss = SettingsSetPayload.model_validate(env.payload)
+            if isinstance(ss.settings.get("mic_muted"), bool):
+                await self._set_mic_muted(ss.settings["mic_muted"])
+            choice = ss.settings.get("voice_choice")
+            if isinstance(choice, str) and choice in self.voice_options:
+                self._spawn(self._prepare_voice(choice))
+            elif ss.settings.get("voice_preview") is True and self._startup["speaker"] == "ready":
+                self._spawn(self._preview_voice())
             self._apply_settings(ss.settings)
             self.emit_settings_snapshot()
         elif env.type == "auth.request":
@@ -562,6 +629,23 @@ class BridgeCoreRuntime:
                     "UPDATE memory SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL",
                     (int(time.time()), memory_id),
                 )
+
+    async def _set_mic_muted(self, muted: bool) -> None:
+        self._mic_muted = muted
+        if muted:
+            if self.voice_loop is not None:
+                self.voice_loop.stop()
+            task = self._voice_task
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            self.voice_loop = None
+            self.mic_active = False
+            self._set_stage("mic", "pending")
+        else:
+            self.ensure_voice_started()
+        if not self._active_turns:
+            self.emit_rest_state()
 
     def _apply_settings(self, updates: dict[str, Any]) -> None:
         theme = updates.get("theme_mode")
@@ -597,17 +681,21 @@ class BridgeCoreRuntime:
                     ctx=ctx,
                 )
 
-    async def _speak_unlock_greeting(self) -> None:
-        if self.speaker is None:
+    async def _speak_ready_greeting(self) -> None:
+        if self.speaker is None or self._active_turns:
             return
         try:
-            res = self.speaker.say(self.display_name, on_start=lambda: self.emit_state("speaking"))
+            def started() -> None:
+                self._greeted = True
+                self.emit_state("speaking")
+            res = self.speaker.say("Systems online. Ready when you are.", on_start=started)
             if inspect.isawaitable(res):
                 await res
         except Exception:
             logger.debug("Unlock greeting speech failed", exc_info=True)
         finally:
-            self.emit_rest_state()
+            if not self._active_turns:
+                self.emit_rest_state()
 
     async def _handle_unlock(self) -> None:
         if not self.locked:
@@ -647,8 +735,6 @@ class BridgeCoreRuntime:
         self.server.send(Envelope.build("auth.state", AuthStatePayload(authenticated=True)))
         self._emit_initial_snapshots()
         self.ensure_voice_started()
-        if self.speaker is not None:
-            self._spawn(self._speak_unlock_greeting())
 
     async def _handle_auth_request(self, req: AuthRequestPayload) -> None:
         if req.action == "unlock":
@@ -670,17 +756,18 @@ class BridgeCoreRuntime:
         self.emit_capabilities_list()
 
     def ensure_voice_started(self) -> None:
-        if self.locked or self._voice_starter is None:
+        if self.locked or self._mic_muted or self._voice_starter is None:
             return
         if self._voice_task is not None and not self._voice_task.done():
             return
+        self._set_stage("mic", "pending")
         self._voice_task = self._spawn(self._voice_starter())
 
     def handle_voice_utterance(self, text: str, *, during_playback: bool = False) -> None:
         from rei.voice.wake import gate_voice, strip_wake_word
 
         cleaned = text.strip()
-        if not cleaned or self.locked:
+        if not cleaned or self.locked or self._mic_muted:
             return
         verdict = gate_voice(
             cleaned,
@@ -688,7 +775,10 @@ class BridgeCoreRuntime:
             turn_active=self._active_turns > 0,
             confirm_pending=bool(self.confirmer is not None and self.confirmer.pending),
             spoken=str(getattr(self.speaker, "current_text", "") or getattr(self.speaker, "last_text", "")),
-            barge_in_enabled=self.barge_in_enabled,
+            barge_in_enabled=(
+                self.barge_in_enabled or strip_wake_word(cleaned) is not None
+                or getattr(self.speaker, "current_text", "") == "Systems online. Ready when you are."
+            ),
         )
         if verdict == "interrupt":
             self.interrupt()
@@ -710,6 +800,7 @@ class BridgeCoreRuntime:
                 self.emit_transcript("final", cleaned)
             return
         self.emit_transcript("final", cleaned)
+        self._stop_dialogue()
         self._spawn(self.run_turn(cleaned, Origin.USER_VOICE))
 
     async def handle_input_text(self, text: str) -> None:
@@ -720,12 +811,25 @@ class BridgeCoreRuntime:
             if self.confirmer.offer(cleaned):
                 self.emit_transcript("final", cleaned)
             return
+        self._stop_dialogue()
         self._spawn(self.run_turn(cleaned, Origin.USER_TYPED))
 
-    def interrupt(self) -> None:
-        token, task = self._current_token, self._current_task
+    def _stop_dialogue(self) -> None:
+        # Only a tool-free generation can be superseded without changing action ordering.
+        if self._dialogue_in_progress and self._current_token and self._current_task:
+            self._current_token.cancel()
+            self._current_task.cancel()
+
+    def _stop_playback(self) -> None:
         if self.speaker is not None:
             self.speaker.stop()
+        if self._playback is not None and not self._playback.done():
+            self._playback.cancel()
+
+    def interrupt(self) -> None:
+        self._turn_sequence += 1
+        self._stop_playback()
+        token, task = self._current_token, self._current_task
         if token is not None and not token.is_cancelled:
             token.cancel()
         if self.confirm_ui is not None:
@@ -741,9 +845,9 @@ class BridgeCoreRuntime:
         if self.orchestrator is None:
             self.emit_error("NO_ORCHESTRATOR", "Core orchestrator is not initialized.")
             return
-        if self.speaker is not None:
-            self.speaker.stop()
-
+        self._turn_sequence += 1
+        sequence = self._turn_sequence
+        self._stop_playback()
         self._active_turns += 1
         token = CancelToken()
         turn_id = f"turn-{secrets.token_hex(4)}"
@@ -761,15 +865,77 @@ class BridgeCoreRuntime:
                     settings={},
                     recent=None,
                 )
-                result = await self.orchestrator.process_turn(text, ctx, token, allow_actions=allow_actions)
+                first_phrase = ""
+                first_audio: asyncio.Task[None] | None = None
+
+                def display_partial(part: str) -> None:
+                    nonlocal first_phrase, first_audio
+                    if self._current_token is not token or token.is_cancelled or sequence != self._turn_sequence:
+                        return
+                    if not part.strip():
+                        return
+                    self.emit_reply(part, turn_id=turn_id)
+                    if self.speaker is not None and first_audio is None and self._startup["speaker"] == "ready":
+                        sentence = re.match(r"^(.{5,}?[.!?])(?:\s|$)", part, re.S)
+                        if sentence:
+                            first_phrase = sentence[1]
+                            first_audio = self._spawn(self.speaker.say(
+                                first_phrase, on_start=lambda: self.emit_state("speaking"),
+                            ))
+                            self._playback = first_audio
+
+                if isinstance(self.orchestrator, Orchestrator) and self.orchestrator.can_stream_dialogue(text, ctx):
+                    self._dialogue_in_progress = True
+                    result = await self.orchestrator.process_turn(
+                        text, ctx, token, allow_actions=allow_actions, on_dialogue=display_partial,
+                        history=self._dialogue_history,
+                    )
+                    if result.success and not token.is_cancelled:
+                        self._dialogue_history = [
+                            *self._dialogue_history[-4:],
+                            {"role": "user", "content": text[:600]},
+                            {"role": "assistant", "content": result.reply[:1000]},
+                        ]
+                else:
+                    result = await self.orchestrator.process_turn(text, ctx, token, allow_actions=allow_actions)
+                    self._dialogue_history = []
                 if token.is_cancelled:
                     return
                 if not self._audit_subscribed:
                     for event in result.audit_events:
                         self.emit_activity_record(event)
-                self.emit_reply(result.reply, turn_id=turn_id)
-                if self.speaker is not None:
-                    await self.speaker.say(result.reply, on_start=lambda: self.emit_state("speaking"))
+                self.emit_reply(result.reply, turn_id=turn_id, presentation=getattr(result, "presentation", None))
+                if self.speaker is not None and sequence == self._turn_sequence:
+                    async def finish_playback() -> None:
+                        try:
+                            if self.voice_choice and self._startup["speaker"] == "pending":
+                                await self._voice_ready_event.wait()
+                            if self.voice_choice and self._startup["speaker"] != "ready":
+                                return
+                            if first_audio is not None:
+                                await first_audio
+                            remainder = result.reply.removeprefix(first_phrase).strip()
+                            if remainder and sequence == self._turn_sequence:
+                                welcome = (
+                                    not self._greeted and self.voice_choice
+                                    and self._startup_status() == "Systems online. Ready when you are."
+                                    and text.strip(" .!?").casefold() in {"hi", "hello", "hello rei", "hey rei"}
+                                )
+                                if welcome:
+                                    remainder = "Systems online. " + remainder
+                                def playback_started() -> None:
+                                    if welcome:
+                                        self._greeted = True
+                                    self.emit_state("speaking")
+                                speech = self.speaker.say(remainder, on_start=playback_started)
+                                if inspect.isawaitable(speech):
+                                    await speech
+                        finally:
+                            if sequence == self._turn_sequence and not self._active_turns:
+                                self.emit_rest_state()
+                                if not self._greeted:
+                                    self.emit_settings_snapshot()
+                    self._playback = self._spawn(finish_playback())
         except asyncio.CancelledError:
             if not token.is_cancelled:
                 raise
@@ -778,15 +944,21 @@ class BridgeCoreRuntime:
             self.emit_error("TURN_FAILED", "Sorry, something went wrong while handling that.")
         finally:
             if self._current_token is token:
+                self._dialogue_in_progress = False
                 self._current_token = None
                 self._current_task = None
             self._active_turns -= 1
-            self.emit_rest_state()
+            if not self._active_turns and (self._playback is None or self._playback.done()):
+                self.emit_rest_state()
+
+    def start_warmup(self) -> None:
+        self._spawn(self.warmup())
 
     async def warmup(self) -> None:
         """Warm local planner KV prefix cache and TTS sidecar/ack cache at launch."""
         async def _warm_local() -> None:
             if self._local_model is None or not callable(getattr(self._local_model, "warmup", None)):
+                self._set_stage("planner", "failed")
                 return
             try:
                 specs = self.registry.get_all_specs() if self.registry is not None else []
@@ -802,25 +974,50 @@ class BridgeCoreRuntime:
                     res = await asyncio.to_thread(warmup_fn, system=sys_prefix, schema=schema)
                     if inspect.isawaitable(res):
                         await res
+                self._set_stage("planner", "ready")
             except Exception:
+                self._set_stage("planner", "failed")
                 logger.debug("Local planner warmup skipped/failed", exc_info=True)
 
-        async def _warm_tts() -> None:
-            tts = self._tts if self._tts is not None else getattr(self.speaker, "tts", None)
-            if tts is None or not callable(getattr(tts, "warmup", None)):
-                return
-            try:
-                res = tts.warmup()
-                if inspect.isawaitable(res):
-                    await res
-                if not self.locked:
-                    self.emit_settings_snapshot()
-            except Exception:
-                logger.debug("TTS warmup skipped/failed", exc_info=True)
-
-        await asyncio.gather(_warm_local(), _warm_tts())
+        saved_voice = self.voice_choice if self.voice_choice != "Qwen · Serena" else None
+        await asyncio.gather(_warm_local(), self._prepare_voice(saved_voice))
         if not self.locked:
             self.ensure_voice_started()
+
+    async def _preview_voice(self) -> None:
+        if self.speaker is not None:
+            try:
+                await self.speaker.say("This is Rei. Ready when you are.", on_start=lambda: self.emit_state("speaking"))
+            finally:
+                if not self._active_turns:
+                    self.emit_rest_state()
+
+    async def _prepare_voice(self, choice: str | None = None) -> None:
+        async with self._voice_lock:
+            self._voice_ready_event.clear()
+            self._set_stage("speaker", "pending")
+            self._voice_error = ""
+            try:
+                if choice and self._voice_factory and self._voice_file:
+                    self._stop_playback()
+                    new_voice = await asyncio.to_thread(self._voice_factory, choice)
+                    self._tts = self.speaker.tts = new_voice
+                    self.voice_choice = choice
+                    tmp = self._voice_file.with_suffix(".tmp")
+                    tmp.write_text(choice, encoding="utf-8")
+                    tmp.replace(self._voice_file)
+                tts = self._tts
+                prepare = getattr(tts, "prepare_output", None) or getattr(tts, "warmup", None)
+                if prepare is None:
+                    raise RuntimeError("Voice engine unavailable")
+                await prepare()
+                self._set_stage("speaker", "ready")
+            except Exception as exc:
+                self._voice_error = str(exc) or type(exc).__name__
+                self._set_stage("speaker", "failed")
+                logger.warning("Voice preparation failed: %s", self._voice_error)
+            finally:
+                self._voice_ready_event.set()
 
     async def shutdown(self) -> None:
         if self.voice_loop is not None and callable(getattr(self.voice_loop, "stop", None)):
@@ -841,6 +1038,8 @@ class BridgeCoreRuntime:
         if self._background_tasks:
             await asyncio.gather(*self._background_tasks, return_exceptions=True)
         tts = self._tts if self._tts is not None else getattr(self.speaker, "tts", None)
+        if self._sidecar and getattr(tts, "sidecar", None) is not self._sidecar:
+            await self._sidecar.shutdown()
         close_fn = getattr(tts, "close", None)
         if callable(close_fn):
             try:
@@ -943,39 +1142,41 @@ def build_headless_runtime(server: BridgeServer) -> BridgeCoreRuntime:
     if not lockfile_path.exists() and (repo_root / "models.lock").exists():
         lockfile_path = repo_root / "models.lock"
 
-    sidecar: Any = None
-    ack_cache: Any = None
-    try:
-        sidecar_mod = importlib.import_module("rei.tts_sidecar")
-        sidecar_cls = getattr(sidecar_mod, "TtsSidecarClient", None)
-        if sidecar_cls is not None:
-            sidecar = sidecar_cls(models_dir=models_dir, lockfile_path=lockfile_path)
-    except Exception:
-        sidecar = None
-    try:
-        ack_mod = importlib.import_module("rei.voice.ack_cache")
-        ack_cls = getattr(ack_mod, "AckCache", None)
-        if ack_cls is not None:
-            ack_cache = ack_cls()
-    except Exception:
-        ack_cache = None
-
-    tts_params = inspect.signature(TextToSpeech.__init__).parameters
-    tts_kwargs: dict[str, Any] = {}
-    if "sidecar" in tts_params:
-        tts_kwargs["sidecar"] = sidecar
-    if "ack_cache" in tts_params:
-        tts_kwargs["ack_cache"] = ack_cache
+    from rei.tts_sidecar import CUSTOM_VOICE_SPEAKERS, TtsSidecarClient
+    from rei.voice.ack_cache import AckCache
 
     model_loader = ModelLoader(str(lockfile_path))
+    sidecar = TtsSidecarClient(models_dir=models_dir, lockfile_path=lockfile_path)
+    voice_file = app_data / "voice.txt"
+    voices = [f"Qwen · {name}" for name in CUSTOM_VOICE_SPEAKERS]
+    # Kokoro's installed voice archive is an NPZ; reading its index needs no model load.
+    import zipfile
     try:
-        tts_model = model_loader.verify_and_get_path(models_dir, "kokoro-v0_19.onnx")
-        tts = TextToSpeech(tts_model, **tts_kwargs)
-        default_tts_name = "kokoro-onnx"
-    except Exception:
-        tts = TextToSpeech(None, **tts_kwargs)
-        default_tts_name = "pyttsx3"
-    tts_name = str(getattr(tts, "active_backend", None) or default_tts_name)
+        with zipfile.ZipFile(models_dir / "voices.bin") as archive:
+            voices.extend(f"Kokoro · {Path(name).stem}" for name in archive.namelist() if name.endswith(".npy"))
+    except (OSError, zipfile.BadZipFile):
+        pass
+    voices.append("Windows · Default")
+
+    def make_voice(label: str) -> TextToSpeech:
+        engine, name = label.split(" · ", 1)
+        cache = AckCache(model_id=f"{engine}-verified-v1", speaker=name)
+        if engine == "Qwen":
+            return TextToSpeech(None, sidecar=sidecar, qwen_speaker=name, ack_cache=cache, strict_qwen=True)
+        if engine == "Windows":
+            return TextToSpeech(None)
+        path = model_loader.verify_and_get_path(models_dir, "kokoro-v0_19.onnx")
+        selected = TextToSpeech(path, voice=name, ack_cache=cache)
+        if selected.kokoro is None:
+            raise RuntimeError("Kokoro could not load")
+        return selected
+
+    try:
+        saved = voice_file.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        saved = ""
+    tts_name = saved if saved in voices else voices[0]
+    tts = make_voice(voices[0])
 
     aec = EchoCanceller()
     confirmer = VoiceConfirmer()
@@ -1014,7 +1215,7 @@ def build_headless_runtime(server: BridgeServer) -> BridgeCoreRuntime:
     )
 
     try:
-        cloud_model: Any = CloudAssistedPlanner(egress_gate, "meta/llama-3.2-11b-vision-instruct")
+        cloud_model: Any = CloudAssistedPlanner(egress_gate)
     except Exception:
         cloud_model = None
     try:
@@ -1068,10 +1269,11 @@ def build_headless_runtime(server: BridgeServer) -> BridgeCoreRuntime:
     start_locked = session_auth is not None or os.getenv("REI_REQUIRE_LOCK", "").lower() in ("1", "true")
 
     async def _start_voice_loop() -> None:
-        if os.getenv("REI_DISABLE_VOICE", "").lower() in ("1", "true"):
-            return
         rt_ref = runtime_holder.get("rt")
         if rt_ref is None:
+            return
+        if os.getenv("REI_DISABLE_VOICE", "").lower() in ("1", "true"):
+            rt_ref._set_stage("mic", "failed")
             return
         try:
             from rei.voice.capture import AudioCapture
@@ -1085,15 +1287,25 @@ def build_headless_runtime(server: BridgeServer) -> BridgeCoreRuntime:
         except Exception as exc:
             logger.warning("Voice input unavailable: %s", exc)
             rt_ref.mic_active = False
+            rt_ref._set_stage("mic", "failed")
             rt_ref.emit_error("VOICE_UNAVAILABLE", f"Microphone or speech recognition unavailable: {exc}")
             rt_ref.emit_rest_state()
             return
 
         def _busy() -> bool:
-            return rt_ref._active_turns > 0 or bool(rt_ref.confirmer is not None and rt_ref.confirmer.pending)
+            return (rt_ref._active_turns > 0 or speaker.is_speaking
+                    or bool(rt_ref.confirmer is not None and rt_ref.confirmer.pending))
 
         def _on_barge_in() -> None:
             speaker.barge_in()
+
+        def on_volume(volume: float) -> None:
+            if not rt_ref.mic_active:
+                rt_ref.mic_active = True
+                rt_ref._set_stage("mic", "ready")
+                if not _busy():
+                    rt_ref.emit_rest_state()
+            rt_ref.emit_level(mic_rms=volume)
 
         voice_loop = VoiceLoop(
             capture,
@@ -1101,14 +1313,15 @@ def build_headless_runtime(server: BridgeServer) -> BridgeCoreRuntime:
             stt,
             aec,
             on_utterance=lambda txt, during_pb: rt_ref.handle_voice_utterance(txt, during_playback=during_pb),
-            on_volume=lambda vol: rt_ref.emit_level(mic_rms=vol),
-            on_transcribing=lambda: None if _busy() else rt_ref.emit_state("thinking"),
+            on_volume=on_volume,
+            on_partial=(lambda text: None if _busy() else rt_ref.emit_transcript("partial", text))
+            if stt.device == "cuda" else None,
+            on_transcribing=lambda: None if _busy() else rt_ref.emit_state("thinking", "Transcribing…"),
             on_discard=lambda: None if _busy() else rt_ref.emit_rest_state(),
             barge_in_enabled=rt_ref.barge_in_enabled,
             on_barge_in=_on_barge_in,
         )
         rt_ref.voice_loop = voice_loop
-        rt_ref.mic_active = True
         rt_ref.stt_backend = f"faster-whisper ({stt.device})"
         if not rt_ref.locked:
             rt_ref.emit_settings_snapshot()
@@ -1121,15 +1334,20 @@ def build_headless_runtime(server: BridgeServer) -> BridgeCoreRuntime:
         except Exception as exc:
             logger.warning("Voice loop stopped: %s", exc)
             rt_ref.mic_active = False
+            rt_ref._set_stage("mic", "failed")
             rt_ref.emit_error("VOICE_STOPPED", f"Voice listening stopped: {exc}")
             rt_ref.emit_rest_state()
+        finally:
+            await capture.stop()
 
     async def _on_ptt_start() -> None:
         rt_ref = runtime_holder.get("rt")
         if rt_ref is None:
             return
+        rt_ref._stop_dialogue()
         if rt_ref.speaker is not None:
-            rt_ref.speaker.stop()
+            rt_ref._turn_sequence += 1
+            rt_ref._stop_playback()
         rt_ref.ensure_voice_started()
 
     async def _on_ptt_stop() -> None:
@@ -1166,5 +1384,14 @@ def build_headless_runtime(server: BridgeServer) -> BridgeCoreRuntime:
         voice_starter=_start_voice_loop,
         music_player=player,
     )
+    def on_voice_error(message: str) -> None:
+        rt._voice_error = message
+        rt._set_stage("speaker", "failed")
+    speaker.on_error = on_voice_error
+    rt.voice_options = voices
+    rt.voice_choice = tts_name
+    rt._voice_factory = make_voice
+    rt._voice_file = voice_file
+    rt._sidecar = sidecar
     runtime_holder["rt"] = rt
     return rt

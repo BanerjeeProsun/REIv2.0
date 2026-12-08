@@ -118,7 +118,7 @@ class _RawModel(FakeModel):
 async def test_conversational_reply_extraction(raw: str, expected: str) -> None:
     orch = _build_orchestrator()
     orch.model = _RawModel(raw)
-    result = await orch.process_turn("hi", _build_ctx(), CancelToken())
+    result = await orch.process_turn("how are you today?", _build_ctx(), CancelToken())
     assert result.success
     assert result.intents == []
     assert result.reply == expected
@@ -219,7 +219,7 @@ async def test_cloud_prompt_is_anonymised_and_reply_rehydrated() -> None:
 async def test_formatter_failure_fails_closed_to_local() -> None:
     cloud, local = _Cloud(), _Local(fail_formatter=True)
     orch = _cloud_orchestrator(cloud, local)
-    result = await orch.process_turn("hi", _cloud_ctx(), CancelToken())
+    result = await orch.process_turn("how are you today?", _cloud_ctx(), CancelToken())
     assert cloud.prompts == []
     assert result.reply == "local reply"
 
@@ -228,7 +228,7 @@ async def test_formatter_failure_fails_closed_to_local() -> None:
 async def test_local_only_never_uses_cloud_or_formatter() -> None:
     cloud, local = _Cloud(), _Local()
     orch = _cloud_orchestrator(cloud, local)
-    result = await orch.process_turn("hi", _build_ctx(), CancelToken())
+    result = await orch.process_turn("how are you today?", _build_ctx(), CancelToken())
     assert cloud.prompts == [] and local.formatter_calls == 0
     assert result.reply == "local reply"
 
@@ -237,7 +237,7 @@ async def test_local_only_never_uses_cloud_or_formatter() -> None:
 async def test_cloud_failure_falls_back_to_local() -> None:
     cloud, local = _Cloud(fail=True), _Local()
     orch = _cloud_orchestrator(cloud, local)
-    result = await orch.process_turn("hi", _cloud_ctx(), CancelToken())
+    result = await orch.process_turn("how are you today?", _cloud_ctx(), CancelToken())
     assert len(cloud.prompts) == 1
     assert result.reply == "local reply"
 
@@ -252,7 +252,7 @@ async def test_small_model_hallucinated_intents_are_dropped(mock_popen: MagicMoc
     orch = _cloud_orchestrator(_Cloud(), _Hallucinating())
     orch.executor.execute = MagicMock(return_value={"status": "success"})  # type: ignore[method-assign]
 
-    hi = await orch.process_turn("hi", _build_ctx(), CancelToken())
+    hi = await orch.process_turn("how are you today?", _build_ctx(), CancelToken())
     assert hi.intents == [] and hi.reply == "Hello!"
     orch.executor.execute.assert_not_called()
 

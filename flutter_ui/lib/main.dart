@@ -39,8 +39,7 @@ Future<void> main(List<String> args) async {
     prefs: prefs,
   );
 
-  await store.initPlatform();
-  unawaited(bridge.start());
-
   runApp(ReiApp(store: store));
+  unawaited(bridge.start());
+  await store.initPlatform();
 }

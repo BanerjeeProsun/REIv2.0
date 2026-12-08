@@ -1,6 +1,6 @@
 import asyncio
 import re
-from typing import Any
+from typing import Any, Callable
 from dataclasses import dataclass
 
 from rei.intents.schemas import IntentProposal
@@ -37,6 +37,7 @@ class TurnResult:
     decisions: list[PolicyDecision]
     execution_results: list[dict[str, Any]]
     audit_events: list[dict[str, Any]]
+    presentation: dict[str, Any] | None = None
 
 
 class Orchestrator:
@@ -72,6 +73,8 @@ class Orchestrator:
         ctx: PolicyContext,
         cancel_token: CancelToken,
         allow_actions: bool = True,
+        on_dialogue: Callable[[str], None] | None = None,
+        history: list[dict[str, str]] | None = None,
     ) -> TurnResult:
         """Run one turn. allow_actions=False makes it purely conversational
         (e.g. the setup greeting): no capabilities are offered to the model and
@@ -86,6 +89,12 @@ class Orchestrator:
             cancel_token.raise_if_cancelled()
             specs = self.registry.get_all_specs() if allow_actions else []
             shortcut = self._shortcut(utterance) if allow_actions else None
+            if shortcut is None and on_dialogue is not None and self.can_stream_dialogue(utterance, ctx):
+                answer, route = await self._converse(utterance, ctx, cancel_token, history or [], on_dialogue)
+                cancel_token.raise_if_cancelled()
+                audit_events.append({"stage": "propose", "route": route})
+                self._write_audit(audit_events)
+                return TurnResult(True, answer or self.FALLBACK_REPLY, [], [], [], audit_events)
             if shortcut is not None:
                 # Unambiguous commands ("pause", "next song") skip the model:
                 # instant, and a small model can't misread them. Policy still applies.
@@ -213,6 +222,14 @@ class Orchestrator:
                 audit_events.append({"stage": "summarize", "sources": [i.capability for i, _ in to_summarize]})
             if rest:
                 parts.append(self._report(rest))
+            presentation = None
+            if len(outcomes) == 1:
+                intent, status, data = outcomes[0]
+                if status == "executed" and data and data.get("status") == "success":
+                    if intent.capability == "system.info" and intent.args.get("kind") == "battery":
+                        presentation = {"battery": data.get("battery")}
+                    elif intent.capability == "files.search":
+                        presentation = {"files": data.get("matches", [])[:10]}
             reply = " ".join(p for p in parts if p) or "No actions were taken."
             if vault is not None:
                 reply = vault.rehydrate(reply)
@@ -224,6 +241,7 @@ class Orchestrator:
                 intents=intents,
                 decisions=decisions,
                 execution_results=execution_results,
+                presentation=presentation,
                 audit_events=audit_events,
             )
 
@@ -388,10 +406,64 @@ class Orchestrator:
             grounded = [max(grounded, key=lambda pair: pair[1])]
         return [i for i, _ in grounded]
 
+    async def _converse(self, text: str, ctx: PolicyContext, token: CancelToken,
+                        history: list[dict[str, str]], on_text: Callable[[str], None]) -> tuple[str, str]:
+        router = self.model
+        local = getattr(getattr(router, "local_model", None), "converse")
+        if isinstance(router, ModelRouter) and router.route(ctx.privacy_mode) == Route.CLOUD and router.formatter:
+            vault = Vault()
+            scrubber = Anonymizer(self.prompt_builder.known_entities())
+            context = "\n".join(f"{msg['role']}: {msg['content']}" for msg in history[-2:])
+            prompt = scrubber.scrub(f"{context}\nUser: {text}".strip(), vault)
+            partial = ""
+
+            def publish(raw: str) -> None:
+                nonlocal partial
+                # Keep an unfinished placeholder off screen until rehydration is possible.
+                if raw.rfind("[") > raw.rfind("]"):
+                    raw = raw[:raw.rfind("[")]
+                partial = vault.rehydrate(raw)
+                if partial:
+                    on_text(partial)
+            try:
+                spans = await router.formatter.detect_spans(prompt, token)
+                prompt = scrubber.apply_spans(prompt, spans, vault)
+                converse = getattr(router.cloud_model, "converse")
+                raw = await converse(prompt, token, publish)
+                if raw.strip():
+                    return vault.rehydrate(raw), "cloud_dialogue"
+            except Exception:
+                if partial:
+                    return partial, "cloud_dialogue_interrupted"
+        return await local(text, history, token, on_text), "local_dialogue"
+
+    def can_stream_dialogue(self, text: str, ctx: PolicyContext) -> bool:
+        # Device, account and action questions still need the checked planner.
+        if not isinstance(self.model, ModelRouter):
+            return False
+        if not callable(getattr(self.model.local_model, "converse", None)):
+            return False
+        action_or_device = (
+            r"\b(my|current|today|now|local|system|computer|battery|time|files?|folders?|emails?|"
+            r"calendar|weather|open|close|launch|search|find|play|remember|clipboard|screen|volume|"
+            r"messages?|reminders?|connectors?|music|and then)\b"
+        )
+        general_question = (
+            r"^(?:what (?:is|are|about)|what['’]s|why|how (?:does|do|is|are|can I)|who (?:is|was)|"
+            r"(?:and |but )?(?:why|how so|what about)|what do you think|help me understand|can you explain|"
+            r"explain|tell me about|tell me a joke|give me an example|tell me more|elaborate)\b"
+        )
+        return not re.search(action_or_device, text, re.I) and bool(re.match(general_question, text, re.I))
+
     def _shortcut(self, utterance: str) -> str | None:
         """Deterministic fast path for unambiguous commands ("pause", "volume 50",
         "open notepad", "lock screen", etc.). Emits IntentProposal JSON only;
         never executes directly. Returns None when the LLM planner is needed."""
+        social = utterance.casefold().strip(" .!?")
+        if social in {"hi", "hello", "hey rei", "hello rei", "hi rei"}:
+            return '{"reply":"Hello. What can I do for you?","intents":[]}'
+        if social in {"thanks", "thank you", "thanks rei"}:
+            return '{"reply":"You’re welcome.","intents":[]}'
         return propose_fast_path_json(utterance, self.registry)
 
     def _parse(self, raw_output: str) -> list[IntentProposal]:

@@ -71,11 +71,13 @@ class TextToSpeech:
         sidecar: TtsSidecarClient | None = None,
         qwen_speaker: str = RECOMMENDED_SPEAKER,
         ack_cache: AckCache | None = None,
-        chunk_size: int = 8,
+        strict_qwen: bool = False,
+        chunk_size: int = 4,
     ) -> None:
         self.model_path = model_path
         self.voice = voice
         self.sample_rate = sample_rate
+        self.strict_qwen = strict_qwen
         self.sidecar = sidecar
         self.qwen_speaker = qwen_speaker
         self.ack_cache = ack_cache
@@ -111,6 +113,8 @@ class TextToSpeech:
             try:
                 await self.sidecar.start()
             except TtsSidecarError as exc:
+                if self.strict_qwen:
+                    raise
                 print(f"Qwen3-TTS sidecar unavailable ({exc}); falling back to Kokoro.")
                 self._sidecar_failed = True
 
@@ -136,6 +140,40 @@ class TextToSpeech:
             "warmup_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
 
+    async def prepare_output(self) -> None:
+        """Prime the selected voice and verify the default output can start."""
+        await self.warmup(warm_ack_cache=False)
+        greeting = "Systems online. Ready when you are."
+        if self.active_backend == "pyttsx3":
+            def probe_sapi() -> None:
+                import pyttsx3  # type: ignore[import-untyped]
+                engine = pyttsx3.init()
+                if not engine.getProperty("voices"):
+                    raise TTSError("No system voice available")
+                volume = engine.getProperty("volume")
+                try:
+                    engine.setProperty("volume", 0.0)
+                    engine.say("Ready.")
+                    engine.runAndWait()
+                    sd.check_output_settings(channels=1)
+                finally:
+                    engine.setProperty("volume", volume)
+            await asyncio.to_thread(probe_sapi)
+            return
+        cached = self.ack_cache.lookup(greeting) if self.ack_cache else None
+        if cached is None:
+            audio, rate = await self.synthesize(greeting)
+            if not len(audio):
+                raise TTSError("Voice warmup returned no audio")
+            if self.ack_cache:
+                self.ack_cache.put(greeting, audio, rate)
+        else:
+            _, rate = cached
+        def probe_device() -> None:
+            with sd.OutputStream(samplerate=rate, channels=1, dtype="float32") as stream:
+                stream.write(np.zeros((128, 1), dtype=np.float32))
+        await asyncio.to_thread(probe_device)
+
     async def speak(
         self,
         text: str,
@@ -154,9 +192,17 @@ class TextToSpeech:
         if self.sidecar is not None and not self._sidecar_failed:
             sidecar = self.sidecar
             played_any = False
+            cacheable = self.ack_cache is not None and (
+                text in DEFAULT_ACK_PHRASES or text in {"Hello. What can I do for you?", "You’re welcome."}
+                or re.fullmatch(
+                    r"Battery is at \d{1,3}%, (?:plugged in|on battery)(?:, battery saver on)?\.", text
+                ) is not None
+            )
+            clip: list[np.ndarray] = []
+            clip_rate = self.sample_rate
             try:
                 async def _sentence_chunks() -> AsyncIterator[tuple[np.ndarray, int]]:
-                    nonlocal played_any
+                    nonlocal played_any, clip_rate
                     for sentence in split_sentences(text):
                         cancel_token.raise_if_cancelled()
                         async for chunk, sr in sidecar.stream_synthesize(
@@ -166,13 +212,23 @@ class TextToSpeech:
                             chunk_size=self.chunk_size,
                         ):
                             played_any = True
+                            if cacheable:
+                                clip.append(chunk)
+                                clip_rate = sr
                             yield chunk, sr
 
                 await self.play_stream(_sentence_chunks(), cancel_token, on_level)
+                if clip and self.ack_cache and not cancel_token.is_cancelled:
+                    try:
+                        self.ack_cache.put(text, np.concatenate(clip), clip_rate)
+                    except OSError:
+                        pass  # Audio has already played; caching is optional.
                 return
             except asyncio.CancelledError:
                 raise
             except TtsSidecarError as exc:
+                if self.strict_qwen:
+                    raise
                 print(f"Qwen3-TTS sidecar error ({exc}); falling back to Kokoro.")
                 self._sidecar_failed = True
                 if played_any:
@@ -214,6 +270,8 @@ class TextToSpeech:
             try:
                 return await self.sidecar.synthesize(text, speaker=self.qwen_speaker)
             except TtsSidecarError as exc:
+                if self.strict_qwen:
+                    raise
                 print(f"Qwen3-TTS synthesize failed ({exc}); falling back to Kokoro.")
                 self._sidecar_failed = True
 
@@ -279,6 +337,7 @@ class TextToSpeech:
 
         async def _pump() -> None:
             nonlocal stream
+            waiting_for_voice = True
             try:
                 async for chunk, sr in chunks:
                     if cancel_token.is_cancelled:
@@ -286,6 +345,13 @@ class TextToSpeech:
                     samples = np.asarray(chunk, dtype=np.float32).reshape(-1)
                     if not samples.size:
                         continue
+                    if waiting_for_voice:
+                        onset = np.flatnonzero(np.abs(samples) > 0.0005)
+                        if not onset.size:
+                            continue
+                        # Preserve the attack while discarding synthesized lead-in silence.
+                        samples = samples[max(0, int(onset[0]) - int(sr * .015)):]
+                        waiting_for_voice = False
                     if stream is None:
                         blocksize = max(1, int(sr * FRAME_S))
                         stream = output_stream_cls(
@@ -293,11 +359,14 @@ class TextToSpeech:
                             channels=1,
                             dtype="float32",
                             blocksize=blocksize,
+                            latency="low",
                             callback=_callback,
                         )
                         self._active_stream = stream
+                        pcm_queue.put_nowait(samples)
                         stream.start()
-                    pcm_queue.put_nowait(samples)
+                    else:
+                        pcm_queue.put_nowait(samples)
             finally:
                 finished_event.set()
 
@@ -329,13 +398,12 @@ class TextToSpeech:
         cancel_token: CancelToken,
         on_level: LevelCallback = lambda level: None,
     ) -> None:
-        """Plays audio without blocking the event loop or any worker thread.
-
-        sd.play() is non-blocking; instead of sd.wait() (which can hang when
-        another stream replaces the global one) we wait out the clip's known
-        duration on the event loop, feed the amplitude envelope to on_level,
-        and always sd.stop() at the end. Playback therefore always terminates.
-        """
+        """Play cached PCM through the same callback and cancellation path as streamed speech."""
+        if getattr(sd, "OutputStream", None) is not None:
+            async def clip() -> AsyncIterator[tuple[np.ndarray, int]]:
+                yield audio, sample_rate
+            await self.play_stream(clip(), cancel_token, on_level)
+            return
         envelope = amplitude_envelope(audio, sample_rate)
         duration = len(np.asarray(audio).reshape(-1)) / float(sample_rate)
         loop = asyncio.get_running_loop()
@@ -364,32 +432,45 @@ class TextToSpeech:
         init/say/runAndWait all run in the same worker thread: SAPI's COM
         objects are apartment-bound and silently fail if used across threads.
         """
+        stopped = threading.Event()
+        loop = asyncio.get_running_loop()
+
         def _speak_sync() -> None:
-            import pyttsx3  # type: ignore
+            import pyttsx3  # type: ignore[import-untyped]
 
             engine = pyttsx3.init()
+            engine.connect("started-word", lambda *args, **kwargs: loop.call_soon_threadsafe(on_level, 0.5))
             engine.say(text)
-            engine.runAndWait()
+            engine.startLoop(False)
+            try:
+                while not stopped.is_set():
+                    engine.iterate()
+                    if not engine.isBusy():
+                        break
+                    stopped.wait(.015)
+                if stopped.is_set():
+                    engine.stop()
+                    engine.iterate()
+            finally:
+                engine.endLoop()
 
-        loop = asyncio.get_running_loop()
-        task = loop.run_in_executor(None, _speak_sync)
-        timeout = len(text) * 0.08 + 5.0
-        start = loop.time()
+        task = asyncio.create_task(asyncio.to_thread(_speak_sync))
+        cancel = asyncio.create_task(cancel_token.wait())
         try:
-            while not task.done():
-                if cancel_token.is_cancelled or loop.time() - start > timeout:
-                    break
-                # No waveform available: synthetic pulse keeps the orb alive
-                on_level(0.35 + 0.25 * math.sin((loop.time() - start) * 9.0))
-                await asyncio.sleep(FRAME_S)
+            await asyncio.wait({task, cancel}, timeout=len(text) * .12 + 6, return_when=asyncio.FIRST_COMPLETED)
         finally:
+            stopped.set()
+            cancel.cancel()
+            await asyncio.gather(cancel, return_exceptions=True)
+            await task
             on_level(0.0)
 
     def stop_immediately(self) -> None:
         """Hard stop for barge-in (VOI-05)."""
         if self._active_stream is not None:
             try:
-                self._active_stream.stop()
+                abort = getattr(self._active_stream, "abort", self._active_stream.stop)
+                abort()
                 self._active_stream.close()
             except Exception as e:
                 print(f"OutputStream stop failed: {e}")

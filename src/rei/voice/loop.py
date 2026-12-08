@@ -51,6 +51,7 @@ class VoiceLoop:
         on_volume: Callable[[float], None] = lambda v: None,
         on_transcribing: Callable[[], None] = lambda: None,
         on_discard: Callable[[], None] = lambda: None,
+        on_partial: Callable[[str], None] | None = None,
         *,
         end_silence_s: float = END_SILENCE_S,
         barge_in_enabled: bool = False,
@@ -64,6 +65,9 @@ class VoiceLoop:
         self.on_volume = on_volume
         self.on_transcribing = on_transcribing
         self.on_discard = on_discard
+        self.on_partial = on_partial
+        self._preview_task: asyncio.Task[None] | None = None
+        self._utterance_id = 0
         self.barge_in_enabled = barge_in_enabled
         self.on_barge_in = on_barge_in
         self._running = False
@@ -77,6 +81,7 @@ class VoiceLoop:
         self._during_playback = False
 
         chunks_per_s = capture.sample_rate / capture.chunk_size
+        self._preview_interval = max(1, round(chunks_per_s * 1.3))
         self.end_silence_s = end_silence_s
         self.silence_threshold_chunks = max(1, int(round(end_silence_s * chunks_per_s)))
         self.max_utterance_chunks = int(MAX_UTTERANCE_S * chunks_per_s)
@@ -88,15 +93,22 @@ class VoiceLoop:
     async def start(self) -> None:
         self._running = True
         await self.capture.start()
+        first_frame = True
 
         print("Voice loop started. Listening...")
 
         while self._running:
             try:
                 # Get raw audio chunk from microphone
-                chunk = await self.capture.get_chunk()
+                if first_frame:
+                    chunk = await asyncio.wait_for(self.capture.get_chunk(), timeout=4)
+                    first_frame = False
+                else:
+                    chunk = await self.capture.get_chunk()
                 self.on_volume(float(np.max(np.abs(chunk))))
                 await self.process_chunk(chunk)
+            except asyncio.TimeoutError as exc:
+                raise RuntimeError("Microphone opened but delivered no audio frames") from exc
             except asyncio.CancelledError:
                 break
             except Exception as e:
@@ -106,6 +118,9 @@ class VoiceLoop:
 
     def stop(self) -> None:
         self._running = False
+        self._utterance_id += 1
+        if self._preview_task is not None:
+            self._preview_task.cancel()
 
     def _is_speech(self, chunk: np.ndarray, rms: float, playback: bool) -> bool:
         if playback:
@@ -151,12 +166,30 @@ class VoiceLoop:
         else:
             self._silence_frames += 1
 
+        # Only speculate on sustained speech with the accelerated recognizer.
+        # Final transcription owns the turn. Preview text never dispatches an action.
+        if (self.on_partial and is_speech and not self._during_playback
+                and len(self._speech_buffer) % self._preview_interval == 0
+                and (self._preview_task is None or self._preview_task.done())):
+            audio = np.concatenate(self._speech_buffer[-3 * self._preview_interval:]).flatten()
+            self._preview_task = asyncio.create_task(self._preview(audio, self._utterance_id))
+
         if (self._silence_frames >= self.silence_threshold_chunks
                 or len(self._speech_buffer) >= self.max_utterance_chunks):
             print("Speech ended, processing...")
             await self._handle_utterance()
 
+    async def _preview(self, audio: np.ndarray, utterance_id: int) -> None:
+        try:
+            text = await self.stt.transcribe(audio, CancelToken(), beam_size=1)
+            if text and utterance_id == self._utterance_id and self.on_partial:
+                self.on_partial(text)
+        except Exception:
+            # Preview is opportunistic; the final recognition still gets the full utterance.
+            return
+
     def _reset_vad(self) -> None:
+        self._utterance_id += 1
         self._speech_buffer = []
         self._preroll.clear()
         self._onset = 0
