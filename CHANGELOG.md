@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased | Rei 4 planning
+
+- Published the [Architecture Bible, Edition 4.0](docs/Rei_Architecture_Bible_v4_0.pdf) and [migration roadmap](docs/rei-4.md) for an in-place Windows experience with voice and keyboard control.
+- Documented the proposed milestones, automated test specifications, manual checks and release criteria. Implementation and sign-off remain pending.
+- This documentation update leaves the application at v3.0.0 and preserves the previous architecture document.
+
 ## v3.0.0 — Rei v3.0 (2026-12-04)
 
 Major release migrating Rei's desktop frontend from PySide6/QML to Flutter, introducing an isolated Qwen3-TTS CUDA sidecar, tightening security/egress boundaries, adding native Windows 11 authentication and capabilities, and reducing end-to-end voice latency.

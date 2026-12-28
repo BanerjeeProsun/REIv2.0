@@ -1,53 +1,37 @@
-# Rei v3.0
+# Rei
 
-Rei v3.0 is a local-first, privacy-obsessed AI operating layer for Windows 11. It acts as a fast, capability-gated bridge between your voice and your operating system. Built with strict trust boundaries, Rei guarantees that model output is an intent proposal, never a direct execution.
+An experimental, local-first AI layer for Windows 11.
 
-Rei processes audio locally (`faster-whisper` + `Qwen3-TTS` / `kokoro-onnx`), plans using a local quantized model (`Llama-3.2-1B-Instruct`) or anonymized cloud routing, and executes typed capabilities securely behind HMAC-signed single-use `GrantToken`s and `GuardedSocket` egress control.
+**Current release [v3.0.0](https://github.com/BanerjeeProsun/REIv2.0/releases/tag/v3.0.0)** · **Next direction [Rei 4](docs/rei-4.md)** · **[Read the Architecture Bible, Edition 4.0](docs/Rei_Architecture_Bible_v4_0.pdf)**
 
-## Deep Architectural Overview
+## Where Rei is going
 
-The architecture of Rei v3.0 is designed around strict trust boundaries and explicit control flow. It ensures that arbitrary AI hallucinations cannot compromise the operating system.
+Imagine reading a report and saying “move this window left.” Rei should identify the window you meant, show a small preview when needed, verify the move and give the desktop back to you. You should be able to do the same thing from the keyboard without navigating a chat history.
 
-### 1. The 8-Stage Execution Pipeline
-Every user request or worker trigger goes through a deterministic, side-effect-free pipeline.
-* Capture: Voice input is transcribed via local STT to a UserUtterance.
-* Propose: Deterministic fast-path rules or the LLM output a JSON intent proposal.
-* Parse: The raw JSON is validated against strict Pydantic schemas. Invalid output halts the process.
-* Decide: The Policy Engine evaluates the intent against security rules and issues a PolicyDecision (ALLOW, CONFIRM, DENY).
-* Confirm: If required by policy, a UI dialog halts execution until the user approves (R2 voice/click, R3 strict click).
-* Grant: The Policy Engine mints a cryptographically bound, single-use GrantToken.
-* Execute: The Capability Host validates the GrantToken and executes the typed Python function.
-* Report: The result is audited (`audit.jsonl`) and spoken back to the user via TTS.
+Rei 4 is the proposed next major version. The [roadmap](docs/rei-4.md) describes an incremental migration of the existing Python core, Flutter shell and Windows integrations. The first milestone is a verified, read-only battery check from a temporary surface. Voice, context and more complex workflows follow their own test gates.
 
-### 2. Hybrid Intelligence Routing
-Rei utilizes a ModelRouter to ensure maximum resilience and speed.
-* Cloud-Assisted Mode: Rei scrubs PII/secrets locally and routes complex queries to a cloud NIM model (e.g., Llama 3.2 11B) with a strict deadline.
-* Seamless Local Fallback: If the cloud API fails, times out, or loses network connection, the ModelRouter falls back to the local Llama 3.2 1B Instruct GGUF model (`n_gpu_layers=-1` + KV prefix cache).
+> **Development status**
+> Edition 4.0 is a design document. The application version remains 3.0.0. There is no Rei 4 build or release date. Use a disposable development environment and synthetic inputs for evaluation. The current software can interact with real applications and data.
 
-### 3. Hardware-Accelerated Voice Engine
-The voice pipeline is fully local and runs concurrently to maintain low latency.
-* Speech-to-Text: Powered by `faster-whisper` on GPU (CUDA `float16`, CPU `int8` fallback) with automatic cuBLAS/cuDNN discovery and hallucination filtering.
-* Voice Activity Detection: WebRTC VAD (aggressiveness level 3) + adaptive RMS floor (`END_SILENCE_S = 0.36`).
-* Text-to-Speech: Uses `Qwen3-TTS` (`faster-qwen3-tts` inside an isolated `Supervisor`-managed CUDA sidecar process) with `AckCache` instant acknowledgements and automatic `kokoro-onnx` / Windows SAPI5 (`pyttsx3`) fallbacks.
+## What is in the v3 codebase
 
-### 4. Zero-Password Secure Memory
-Rei possesses long-term memory via a persistent SQLite database encrypted at rest using the Windows Data Protection API (DPAPI).
-* The encryption key is cryptographically bound to the user's active Windows logon session.
-* External processes or unauthorized users cannot decrypt the memory store, even if they steal the physical database file.
-* Tainted reads (e.g. clipboard, documents) are blocked from writing to persistent memory (`MEM-01`).
+- **Desktop** - A Flutter Windows client with a tray icon, hotkey support, an animated orb, a command palette and a multi-page interface. See the [Windows integration notes](docs/windows-integration.md).
+- **Core** - A Python process launched through `rei-core` with a local [WebSocket bridge](docs/bridge.md). A connected bridge and a ready speech engine are separate states.
+- **Speech and reasoning** - Local voice activity detection and Whisper transcription, deterministic command matching, model adapters and optional speech synthesis. The Qwen speech worker has separate dependencies.
+- **Actions** - Typed capability specifications, policy checks, confirmations and grant verification. A valid proposal can still describe the wrong task. Review the target and avoid sensitive operations.
+- **Data** - Local SQLite stores and an activity journal. Some fields use Windows data protection. Treat local logs and stored data as sensitive. Cloud and connector integrations have separate data flows.
 
-### 5. Decoupled Flutter Frontend & Headless Core (`rei-core`)
-The desktop UI is built with Flutter (`flutter_ui/`) and communicates with the headless Python core (`rei-core`, entrypoint `rei.bridge.main:main`) over an authenticated loopback WebSocket (`127.0.0.1`, documented in `docs/bridge.md`).
-* Dual-Theme Design System: Dark (default), Light, and Follow-System modes defined in `design/tokens.json` with a custom GLSL shader Voice Orb (`flutter_ui/shaders/rei_orb.frag`).
-* Windows Shell Integration: System tray (Show/Hide/Quit), configurable global push-to-talk hotkey, opt-in start-at-logon, toast notifications, single-instance focus, and fail-closed Windows Hello session lock.
+The [previous architecture document](docs/Rei_Architecture_Bible_v3_1.pdf) remains available for historical context. The [changelog](CHANGELOG.md) records release history.
 
-## How to Run Rei
+## Running v3 from source
+
+These instructions cover a developer checkout. The base dependency sync alone does not provide a full voice setup. Model assets, a populated local Whisper cache and separate speech-worker dependencies may be required. See [models.lock](models.lock) for the tracked asset manifest.
 
 ### Prerequisites
 - **OS:** Windows 11
 - **Python:** `>=3.11` with [`uv`](https://docs.astral.sh/uv/)
 - **Flutter:** Flutter SDK (`>=3.x`) + Visual Studio C++ desktop workload (`flutter doctor`)
-- **Hardware (recommended):** NVIDIA GPU with CUDA for accelerated STT & Qwen3-TTS (CPU/Kokoro/SAPI5 fallbacks are automatic)
+- **Hardware** - NVIDIA GPU with CUDA for accelerated STT and Qwen3-TTS. Test each fallback on your machine before relying on it.
 
 ### 1. One-Time Setup
 ```powershell
@@ -55,14 +39,14 @@ The desktop UI is built with Flutter (`flutter_ui/`) and communicates with the h
 git clone https://github.com/BanerjeeProsun/REIv2.0.git
 cd REIv2.0
 
-# Install the local `rei` package (`rei-core` entrypoint) into `.venv`
-uv pip install --no-deps -e .
+# From an x64 Visual Studio developer shell, sync the locked environment
+uv sync --locked --all-extras
 
 # Download and SHA-256 lock Qwen3-TTS models into `models/` (if not already present)
 uv run --no-sync python scripts/download_qwen_tts.py
 ```
 
-*(Optional)* Add `NIM_API_KEY=...` to `.env` if you plan to use Cloud-Assisted mode.
+Leave provider keys unset for local evaluation. Review the active provider adapter and its terms before enabling any cloud integration.
 
 ### 2. Build and Launch the Assistant (1-Click)
 Build the Flutter Windows desktop client once:
@@ -80,7 +64,7 @@ Then launch Rei using any of these methods (no terminal or manual `PATH` needed 
 
 On launch:
 1. Rei starts in the **Locked** state and triggers **Windows Hello / PIN** verification.
-2. Once unlocked, Rei speaks your display name (default `Prosun`) and opens the UI (or onboarding on first run).
+2. After unlock, check the readiness indicators for typing, microphone and speech. Complete onboarding if prompted.
 3. Use `Ctrl+1..6` to switch pages, `Ctrl+K` for the capability command palette, and `Esc` to interrupt speech/actions.
 
 ### 3. Development Launch & Headless Core
